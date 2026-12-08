@@ -1,0 +1,371 @@
+name: Build Evolution X (Android 17 GMS) - Auto-Chained Overnight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        pass: [1, 2]
+
+    steps:
+      - name: Check If ROM Already Built in Pass 1
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          HTTP_CODE=$(curl -s --retry 3 --retry-delay 5 -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/evox-a17-gms-${{ github.run_number }}")
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo ">>> ROM already released in Pass 1! Skipping Pass 2."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout Builder Repo
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/checkout@v4
+
+      - name: Clean Preinstalled Runner Tools
+        if: steps.check.outputs.skip != 'true'
+        uses: rokibhasansagar/slimhub_actions@main
+
+      - name: Disk Cleanup, 32GB ZRAM, Btrfs Workspace & Build Tools
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -e
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/* /usr/local/share/boost /usr/local/share/chromium /usr/share/swift /usr/local/julia* /var/lib/docker
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs ccache gh bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3-mako zstd
+          gh --version
+
+          # 32GB zstd ZRAM
+          if ! sudo modprobe zram 2>/dev/null; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe zram
+          fi
+          ZDEV=$(sudo zramctl --find --algorithm zstd --size 32G)
+          sudo mkswap "$ZDEV"
+          sudo swapon -p 100 "$ZDEV"
+          sudo sysctl -w vm.swappiness=180 vm.watermark_boost_factor=0 vm.watermark_scale_factor=125 vm.page-cluster=0 || sudo sysctl -w vm.swappiness=100
+
+          # 250GB sparse Btrfs loopback with zstd:3 compression
+          sudo truncate -s 250G /btrfs_build.img
+          sudo mkfs.btrfs -q /btrfs_build.img
+          mkdir -p ~/evox
+          sudo mount -o loop,compress-force=zstd:3,noatime,discard=async /btrfs_build.img ~/evox
+          sudo chown -R $USER:$USER ~/evox
+
+          mkdir -p ~/bin ~/evox/.ccache
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> $GITHUB_PATH
+          git config --global user.name "Builder"
+          git config --global user.email "builder@example.com"
+          df -h / ~/evox
+
+      - name: Restore Latest CCache from GitHub Releases (Own Repo or Run 1 Seed)
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eo pipefail
+          LATEST_CACHE_TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=100" | python3 -c 'import json,sys; rels=[r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; print(rels[0] if rels else "")')
+
+          if [ -n "$LATEST_CACHE_TAG" ]; then
+            echo ">>> Found latest ccache release in this repo: $LATEST_CACHE_TAG. Downloading..."
+            DL_OK=0
+            for i in 1 2 3; do
+              rm -rf /tmp/ccache_dl
+              mkdir -p /tmp/ccache_dl
+              if gh release download "$LATEST_CACHE_TAG" -R "${{ github.repository }}" -p "ccache.tar.zst.*" -D /tmp/ccache_dl; then
+                DL_OK=1
+                break
+              fi
+              echo ">>> Download attempt $i failed, retrying in 15s..."
+              sleep 15
+            done
+            if [ "$DL_OK" -ne 1 ]; then
+              echo ">>> ERROR: Failed to download $LATEST_CACHE_TAG after 3 attempts."
+              exit 1
+            fi
+          else
+            echo ">>> No cache in this repo yet. Pulling Run 1 seed cache from sambhav2358/evox-lemondes-builder..."
+            SEED_BASE="https://github.com/sambhav2358/evox-lemondes-builder/releases/download/ccache-store"
+            mkdir -p /tmp/ccache_dl
+            if curl -fSL --retry 3 --retry-delay 15 -o /tmp/ccache_dl/ccache.tar.zst.aa "$SEED_BASE/ccache.tar.zst.aa"; then
+              echo ">>> Downloaded seed asset: ccache.tar.zst.aa"
+              curl -fSL --retry 3 --retry-delay 15 -o /tmp/ccache_dl/ccache.tar.zst.ab "$SEED_BASE/ccache.tar.zst.ab"
+              echo ">>> Downloaded seed asset: ccache.tar.zst.ab"
+            else
+              echo ">>> Seed cache not found on sambhav2358/evox-lemondes-builder (deleted or private). Starting fresh."
+              rm -rf /tmp/ccache_dl
+            fi
+          fi
+
+          if ls /tmp/ccache_dl/ccache.tar.zst.* >/dev/null 2>&1; then
+            echo ">>> Extracting ccache into ~/evox/.ccache..."
+            LC_ALL=C cat /tmp/ccache_dl/ccache.tar.zst.* | tar --use-compress-program="zstd -d -T0" -xf - -C ~/evox
+            rm -rf /tmp/ccache_dl
+            ccache -d ~/evox/.ccache -s || true
+          fi
+
+      - name: Staged Space-Safe Sync of Evolution X (cnb + GMS)
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -e
+          cd ~/evox
+          repo init -u https://github.com/Evolution-X/manifest -b cnb --git-lfs --depth=1
+          mkdir -p .repo/local_manifests
+          cp "$GITHUB_WORKSPACE/lemonades.xml" .repo/local_manifests/lemonades.xml
+
+          # Sync all repos including vendor/gms in two space-safe batches with retry
+          repo manifest -o /tmp/resolved.xml
+          python3 -c 'import xml.etree.ElementTree as ET; paths=sorted({p.get("path") or p.get("name") for p in ET.parse("/tmp/resolved.xml").findall(".//project") if (p.get("path") or p.get("name"))}); open("/tmp/batch1.txt","w").write("\n".join(p for p in paths if not p.startswith("prebuilts/"))+"\n"); open("/tmp/batch2.txt","w").write("\n".join(p for p in paths if p.startswith("prebuilts/"))+"\n")'
+          xargs -a /tmp/batch1.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || xargs -a /tmp/batch1.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
+          find .repo -name "*.pack" -delete
+          xargs -a /tmp/batch2.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || xargs -a /tmp/batch2.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
+          find .repo -name "*.pack" -delete
+          df -h / ~/evox
+
+      - name: Configure Target & Compile (With 4h30m Safe Cutoff + Auto Swap Shrink)
+        id: compile
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -e
+          cd ~/evox
+          sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
+
+          # Auto-fix missing fingerprint-service.oneplus
+          if ! grep -rn 'name: "android.hardware.biometrics.fingerprint-service.oneplus"' device/ hardware/ vendor/ 2>/dev/null; then
+            if grep -rn 'name: "android.hardware.biometrics.fingerprint-service.oplus"' device/ hardware/ vendor/ 2>/dev/null; then
+              grep -rl "android.hardware.biometrics.fingerprint-service.oneplus" device/oneplus/ | xargs -r sed -i 's/android.hardware.biometrics.fingerprint-service.oneplus/android.hardware.biometrics.fingerprint-service.oplus/g'
+            else
+              grep -rl "android.hardware.biometrics.fingerprint-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.fingerprint-service.oneplus/d'
+            fi
+          fi
+
+          # Strip non-existent face-service.oneplus
+          grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
+
+          source build/envsetup.sh
+          breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
+          rm -rf .repo
+          sync
+          sudo fstrim -v ~/evox || true
+
+          # 28GB swapfile for soong_build peak (auto-shrunk to 8GB once Ninja starts)
+          sudo fallocate -l 28G /swapfile2
+          sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2
+          sudo swapon -p 10 /swapfile2
+
+          # Configure CCache inside Btrfs workspace (18G cap keeps monthly updates single-pass & fast)
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export CCACHE_DIR="$HOME/evox/.ccache"
+          ccache -M 18G
+          ccache -o compression=true
+          export JAVA_TOOL_OPTIONS="-Xmx4g"
+
+          CCACHE_BEFORE=$(du -sm ~/evox/.ccache 2>/dev/null | awk '{print $1}')
+          echo "ccache_before=${CCACHE_BEFORE:-0}" >> "$GITHUB_OUTPUT"
+          echo "compile_started=true" >> "$GITHUB_OUTPUT"
+          START_TS=$(date +%s)
+
+          # Run build with 270-minute (4h 30m) safe cutoff + 2m kill guard
+          timeout --signal=SIGINT --kill-after=2m 270m m evolution -j$(nproc) > /tmp/build.log 2>&1 &
+          BUILD_PID=$!
+
+          SWAP_SHRUNK=0
+          while kill -0 $BUILD_PID 2>/dev/null; do
+            sleep 60
+            # Reclaim +20GB physical disk once soong_build exits and Ninja (10000+ targets) is compiling
+            if [ "$SWAP_SHRUNK" -eq 0 ] && ! pgrep -x soong_build >/dev/null && tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -qE '\[[[:space:]]*[0-9]+% [0-9]+/[0-9]{5,}\]'; then
+              echo ">>> Ninja compilation active! Shrinking /swapfile2 (28G -> 8G) to reclaim +20GB disk..."
+              if sudo swapoff /swapfile2 2>/dev/null; then
+                sudo rm -f /swapfile2
+                sudo fallocate -l 8G /swapfile2
+                sudo chmod 600 /swapfile2
+                sudo mkswap /swapfile2 >/dev/null
+                sudo swapon -p 10 /swapfile2
+                SWAP_SHRUNK=1
+                echo ">>> Disk reclaimed! Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')"
+              fi
+            fi
+            echo "=== $(date +%H:%M:%S) | RAM: $(free -h | awk '/Mem:/{print $3"/"$2}') | Swap: $(free -h | awk '/Swap:/{print $3"/"$2}') | Phys Disk Free: $(df -h / | awk 'NR==2{print $4}') ==="
+            tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | tail -n 3 || true
+          done
+
+          set +e
+          wait $BUILD_PID
+          BUILD_STATUS=$?
+          set -e
+
+          ELAPSED=$(( $(date +%s) - START_TS ))
+          ccache -s || true
+
+          if [ $BUILD_STATUS -eq 0 ]; then
+            echo "build_done=true" >> "$GITHUB_OUTPUT"
+            echo ">>> BUILD COMPLETED SUCCESSFULLY!"
+          elif [ $BUILD_STATUS -eq 124 ] || { [ $BUILD_STATUS -eq 137 ] && [ $ELAPSED -ge 16000 ]; }; then
+            echo "build_done=false" >> "$GITHUB_OUTPUT"
+            echo ">>> Safe 4h30m cutoff reached. Saving ccache for next pass..."
+          else
+            echo "=== BUILD FAILED (exit $BUILD_STATUS) - LAST 80 LINES ==="
+            tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | tail -n 80
+            exit $BUILD_STATUS
+          fi
+
+      - name: Upload Build Log on Failure
+        if: failure() && steps.check.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}-pass${{ matrix.pass }}
+          path: /tmp/build.log
+          if-no-files-found: ignore
+
+      - name: Prepare & Upload ROM Zip to GitHub Releases
+        id: rom_upload
+        if: steps.check.outputs.skip != 'true' && steps.compile.outputs.build_done == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eo pipefail
+          sudo swapoff /swapfile2 2>/dev/null || true
+          sudo rm -f /swapfile2
+
+          OUT_DIR="/home/runner/evox/out/target/product/lemonades"
+          mkdir -p /tmp/rom_release
+
+          for img in boot.img recovery.img dtbo.img vendor_boot.img vbmeta.img vbmeta_system.img vbmeta_vendor.img; do
+            [ -f "$OUT_DIR/$img" ] && cp "$OUT_DIR/$img" /tmp/rom_release/
+          done
+
+          ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "EvolutionX-*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
+          if [ -z "$ROM_ZIPS" ]; then
+            ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "evolution_*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
+          fi
+          if [ -z "$ROM_ZIPS" ]; then
+            ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "*.zip" ! -name "*-target_files-*.zip" ! -name "*-img-*.zip" ! -name "*-symbols*.zip")
+          fi
+
+          if [ -z "$ROM_ZIPS" ]; then
+            echo ">>> ERROR: No flashable ROM zip found in $OUT_DIR!"
+            ls -lh "$OUT_DIR"
+            exit 1
+          fi
+
+          while IFS= read -r z; do
+            [ -f "$z" ] || continue
+            SIZE=$(stat -c%s "$z")
+            BASE=$(basename "$z")
+            (cd "$OUT_DIR" && sha256sum "$BASE") >> /tmp/rom_release/SHA256SUMS.txt
+            if [ "$SIZE" -gt 1992294400 ]; then
+              split -b 1800M "$z" "/tmp/rom_release/${BASE}.part"
+            else
+              cp "$z" "/tmp/rom_release/${BASE}"
+            fi
+          done <<< "$ROM_ZIPS"
+
+          ls -lh /tmp/rom_release/
+
+          RELEASE_TAG="evox-a17-gms-${{ github.run_number }}"
+          for i in 1 2 3; do
+            gh release delete "$RELEASE_TAG" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+            sleep 5
+            if gh release create "$RELEASE_TAG" /tmp/rom_release/* \
+              -R "${{ github.repository }}" \
+              --title "Evolution X Android 17 GMS - OnePlus 9R (Build #${{ github.run_number }})" \
+              --notes "If split into .partaa/.partab, rejoin before flashing: Linux/macOS/Termux: cat EvolutionX*.zip.part* > EvolutionX.zip | Windows CMD: copy /b EvolutionX*.zip.partaa + EvolutionX*.zip.partab EvolutionX.zip (Verify with SHA256SUMS.txt)"; then
+              exit 0
+            fi
+            echo ">>> ROM release upload attempt $i failed, retrying in 15s..."
+            sleep 15
+          done
+          exit 1
+
+      - name: Save CCache to GitHub Release (Atomic Update - Runs After Cutoff & Full Builds)
+        if: (success() || failure()) && steps.check.outputs.skip != 'true' && steps.compile.outputs.compile_started == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_DONE: ${{ steps.compile.outputs.build_done }}
+          CCACHE_BEFORE: ${{ steps.compile.outputs.ccache_before }}
+          ROM_UPLOAD_OUTCOME: ${{ steps.rom_upload.outcome }}
+        run: |
+          set -eo pipefail
+          sudo swapoff /swapfile2 2>/dev/null || true
+          sudo rm -rf /swapfile2 /tmp/rom_release
+
+          if [ ! -d ~/evox/.ccache ]; then
+            echo ">>> No ~/evox/.ccache directory found; skipping upload."
+            exit 0
+          fi
+
+          # Delete everything in ~/evox except .ccache and flush extents before fstrim
+          find ~/evox -mindepth 1 -maxdepth 1 ! -name '.ccache' -exec rm -rf {} +
+          sync
+          sudo fstrim -v ~/evox 2>/dev/null || true
+          df -h / ~/evox
+
+          CCACHE_MB=$(du -sm ~/evox/.ccache | awk '{print $1}')
+          CCACHE_BEFORE="${CCACHE_BEFORE:-0}"
+          if [ "$CCACHE_MB" -lt 100 ]; then
+            echo ">>> CCache only ${CCACHE_MB}MB; skipping upload to protect existing cache."
+            exit 0
+          fi
+          if [ -z "$BUILD_DONE" ] && [ "$CCACHE_MB" -le $((CCACHE_BEFORE + 50)) ]; then
+            echo ">>> Build failed before adding significant cache (${CCACHE_BEFORE}MB -> ${CCACHE_MB}MB); skipping re-upload."
+            exit 0
+          fi
+
+          mkdir -p /tmp/ccache_out
+          # Fast zstd level 1 (ccache already compresses objects internally)
+          tar --use-compress-program="zstd -T0 -1" -cf - -C ~/evox .ccache | split -b 1800M - /tmp/ccache_out/ccache.tar.zst.
+          ls -lh /tmp/ccache_out/
+
+          NEW_CACHE_TAG="ccache-store-${{ github.run_number }}-p${{ matrix.pass }}"
+          UPLOAD_OK=0
+          for i in 1 2 3; do
+            gh release delete "$NEW_CACHE_TAG" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+            sleep 5
+            if gh release create "$NEW_CACHE_TAG" /tmp/ccache_out/ccache.tar.zst.* \
+              -R "${{ github.repository }}" \
+              --title "CCache Store (Build #${{ github.run_number }} Pass ${{ matrix.pass }})" \
+              --notes "Auto-saved compiler cache (${CCACHE_MB}MB, build_done=${BUILD_DONE})."; then
+              UPLOAD_OK=1
+              break
+            fi
+            echo ">>> CCache upload attempt $i failed, retrying in 15s..."
+            sleep 15
+          done
+
+          if [ "$UPLOAD_OK" -eq 1 ]; then
+            echo ">>> New cache safely uploaded as $NEW_CACHE_TAG. Pruning older cache releases..."
+            OLD_TAGS=$(gh api "repos/${{ github.repository }}/releases?per_page=100" | python3 -c 'import json,sys; keep=sys.argv[1]; print("\n".join(r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and r["tag_name"]!=keep))' "$NEW_CACHE_TAG" || true)
+            for t in $OLD_TAGS; do
+              echo ">>> Deleting old cache release: $t"
+              gh release delete "$t" -R "${{ github.repository }}" --yes --cleanup-tag || true
+            done
+            exit 0
+          fi
+
+          # If the ROM is already uploaded, don't fail the workflow over a post-build cache upload hiccup
+          if [ "$BUILD_DONE" = "true" ] && [ "$ROM_UPLOAD_OUTCOME" = "success" ]; then
+            echo ">>> WARNING: ROM already uploaded, but post-build ccache upload failed. Previous cache remains intact."
+            exit 0
+          fi
+
+          echo ">>> ERROR: Failed to upload $NEW_CACHE_TAG after 3 attempts (previous cache remains intact)."
+          exit 1
