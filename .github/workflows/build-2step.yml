@@ -2,6 +2,14 @@ name: Build Evolution X (Android 17 GMS) - Auto-Chained Overnight
 
 on:
   workflow_dispatch:
+    inputs:
+      pass1_mode:
+        description: "Pass 1 mode: sniper (C/C++ reverse cache fill first) or normal (full ROM build)"
+        type: choice
+        default: sniper
+        options:
+          - sniper
+          - normal
 
 permissions:
   contents: write
@@ -37,22 +45,35 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         uses: actions/checkout@v4
 
-      - name: Clean Preinstalled Runner Tools
-        if: steps.check.outputs.skip != 'true'
-        uses: rokibhasansagar/slimhub_actions@main
-
-      - name: Disk Cleanup, 32GB ZRAM, Btrfs Workspace & Build Tools
+      - name: Fast Parallel Cleanup, 32GB ZRAM, zstd:1 Btrfs & Build Tools
         if: steps.check.outputs.skip != 'true'
         run: |
           set -e
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/* /usr/local/share/boost /usr/local/share/chromium /usr/share/swift /usr/local/julia* /var/lib/docker
+          # Stop Docker first so /var/lib/docker removes cleanly, then delete preinstalled SDKs in parallel (~15s)
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          for d in \
+            /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/* /usr/local/share/boost /usr/local/share/chromium \
+            /usr/share/swift /usr/local/julia* /var/lib/docker /opt/az \
+            /usr/share/miniconda /usr/local/share/powershell /usr/local/aws* \
+            /usr/local/share/vcpkg; do
+            (sudo rm -rf "$d" 2>/dev/null || true) &
+          done
+          wait
+
           sudo apt-get update
-          sudo apt-get install -y btrfs-progs ccache gh bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3-mako zstd
+          sudo apt-get install -y --no-install-recommends \
+            btrfs-progs ccache gh bc bison build-essential curl flex \
+            g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick \
+            lib32ncurses-dev lib32readline-dev lib32z1-dev libelf-dev \
+            liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev \
+            libxml2 libxml2-utils lzop pngcrush rsync schedtool \
+            squashfs-tools xsltproc zip zlib1g-dev python3-mako zstd ca-certificates
           gh --version
 
-          # 32GB zstd ZRAM
+          # 32GB zstd ZRAM (14G RAM + 32G ZRAM = 46G fast tier, safely above 42GiB GOMEMLIMIT)
           if ! sudo modprobe zram 2>/dev/null; then
-            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
             sudo modprobe zram
           fi
           ZDEV=$(sudo zramctl --find --algorithm zstd --size 32G)
@@ -60,71 +81,72 @@ jobs:
           sudo swapon -p 100 "$ZDEV"
           sudo sysctl -w vm.swappiness=180 vm.watermark_boost_factor=0 vm.watermark_scale_factor=125 vm.page-cluster=0 || sudo sysctl -w vm.swappiness=100
 
-          # 250GB sparse Btrfs loopback with zstd:3 compression
+          # 250GB sparse Btrfs loopback with fast zstd:1 compression
           sudo truncate -s 250G /btrfs_build.img
           sudo mkfs.btrfs -q /btrfs_build.img
           mkdir -p ~/evox
-          sudo mount -o loop,compress-force=zstd:3,noatime,discard=async /btrfs_build.img ~/evox
+          sudo mount -o loop,compress-force=zstd:1,noatime,discard=async /btrfs_build.img ~/evox
           sudo chown -R $USER:$USER ~/evox
 
           mkdir -p ~/bin ~/evox/.ccache
           curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
           chmod a+x ~/bin/repo
-          echo "$HOME/bin" >> $GITHUB_PATH
+          echo "$HOME/bin" >> "$GITHUB_PATH"
           git config --global user.name "Builder"
           git config --global user.email "builder@example.com"
+          git config --global lfs.concurrenttransfers 12
           df -h / ~/evox
 
-      - name: Restore Latest CCache from GitHub Releases (Own Repo or Run 1 Seed)
+      - name: Parallel CCache Restore & Fast Staged Repo Sync (cnb + GMS)
         if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eo pipefail
-          LATEST_CACHE_TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=100" | python3 -c 'import json,sys; rels=[r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; print(rels[0] if rels else "")')
 
-          if [ -n "$LATEST_CACHE_TAG" ]; then
-            echo ">>> Found latest ccache release in this repo: $LATEST_CACHE_TAG. Downloading..."
-            DL_OK=0
-            for i in 1 2 3; do
-              rm -rf /tmp/ccache_dl
-              mkdir -p /tmp/ccache_dl
-              if gh release download "$LATEST_CACHE_TAG" -R "${{ github.repository }}" -p "ccache.tar.zst.*" -D /tmp/ccache_dl; then
-                DL_OK=1
-                break
+          # Download and extract CCache in the background while repo sync runs
+          (
+            set -eo pipefail
+            LATEST_CACHE_TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=100" | python3 -c 'import json,sys; rels=[r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; print(rels[0] if rels else "")')
+
+            if [ -n "$LATEST_CACHE_TAG" ]; then
+              echo ">>> Found latest ccache release in this repo: $LATEST_CACHE_TAG. Downloading..."
+              DL_OK=0
+              for i in 1 2 3; do
+                rm -rf /tmp/ccache_dl
+                mkdir -p /tmp/ccache_dl
+                if gh release download "$LATEST_CACHE_TAG" -R "${{ github.repository }}" -p "ccache.tar.zst.*" -D /tmp/ccache_dl; then
+                  DL_OK=1
+                  break
+                fi
+                echo ">>> Download attempt $i failed, retrying in 15s..."
+                sleep 15
+              done
+              if [ "$DL_OK" -ne 1 ]; then
+                echo ">>> ERROR: Failed to download $LATEST_CACHE_TAG after 3 attempts."
+                exit 1
               fi
-              echo ">>> Download attempt $i failed, retrying in 15s..."
-              sleep 15
-            done
-            if [ "$DL_OK" -ne 1 ]; then
-              echo ">>> ERROR: Failed to download $LATEST_CACHE_TAG after 3 attempts."
-              exit 1
-            fi
-          else
-            echo ">>> No cache in this repo yet. Pulling Run 1 seed cache from sambhav2358/evox-lemondes-builder..."
-            SEED_BASE="https://github.com/sambhav2358/evox-lemondes-builder/releases/download/ccache-store"
-            mkdir -p /tmp/ccache_dl
-            if curl -fSL --retry 3 --retry-delay 15 -o /tmp/ccache_dl/ccache.tar.zst.aa "$SEED_BASE/ccache.tar.zst.aa"; then
-              echo ">>> Downloaded seed asset: ccache.tar.zst.aa"
-              curl -fSL --retry 3 --retry-delay 15 -o /tmp/ccache_dl/ccache.tar.zst.ab "$SEED_BASE/ccache.tar.zst.ab"
-              echo ">>> Downloaded seed asset: ccache.tar.zst.ab"
             else
-              echo ">>> Seed cache not found on sambhav2358/evox-lemondes-builder (deleted or private). Starting fresh."
-              rm -rf /tmp/ccache_dl
+              echo ">>> No cache in this repo yet. Pulling Run 1 seed cache..."
+              SEED_BASE="https://github.com/sambhav2358/evox-lemondes-builder/releases/download/ccache-store"
+              mkdir -p /tmp/ccache_dl
+              if curl -fSL --retry 3 --retry-delay 15 -o /tmp/ccache_dl/ccache.tar.zst.aa "$SEED_BASE/ccache.tar.zst.aa"; then
+                curl -fSL --retry 3 --retry-delay 15 -o /tmp/ccache_dl/ccache.tar.zst.ab "$SEED_BASE/ccache.tar.zst.ab"
+              else
+                echo ">>> Seed cache not found. Starting fresh."
+                rm -rf /tmp/ccache_dl
+              fi
             fi
-          fi
 
-          if ls /tmp/ccache_dl/ccache.tar.zst.* >/dev/null 2>&1; then
-            echo ">>> Extracting ccache into ~/evox/.ccache..."
-            LC_ALL=C cat /tmp/ccache_dl/ccache.tar.zst.* | tar --use-compress-program="zstd -d -T0" -xf - -C ~/evox
-            rm -rf /tmp/ccache_dl
-            ccache -d ~/evox/.ccache -s || true
-          fi
+            if ls /tmp/ccache_dl/ccache.tar.zst.* >/dev/null 2>&1; then
+              echo ">>> Extracting ccache into ~/evox/.ccache..."
+              LC_ALL=C cat /tmp/ccache_dl/ccache.tar.zst.* | tar --use-compress-program="zstd -d" -xf - -C ~/evox
+              rm -rf /tmp/ccache_dl
+              echo ">>> Background CCache restore complete!"
+            fi
+          ) > /tmp/ccache_restore.log 2>&1 &
+          CACHE_PID=$!
 
-      - name: Staged Space-Safe Sync of Evolution X (cnb + GMS)
-        if: steps.check.outputs.skip != 'true'
-        run: |
-          set -e
           cd ~/evox
           repo init -u https://github.com/Evolution-X/manifest -b cnb --git-lfs --depth=1
           mkdir -p .repo/local_manifests
@@ -133,15 +155,29 @@ jobs:
           # Sync all repos including vendor/gms in two space-safe batches with retry
           repo manifest -o /tmp/resolved.xml
           python3 -c 'import xml.etree.ElementTree as ET; paths=sorted({p.get("path") or p.get("name") for p in ET.parse("/tmp/resolved.xml").findall(".//project") if (p.get("path") or p.get("name"))}); open("/tmp/batch1.txt","w").write("\n".join(p for p in paths if not p.startswith("prebuilts/"))+"\n"); open("/tmp/batch2.txt","w").write("\n".join(p for p in paths if p.startswith("prebuilts/"))+"\n")'
-          xargs -a /tmp/batch1.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || xargs -a /tmp/batch1.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
+          xargs -a /tmp/batch1.txt repo sync -c -j12 --no-clone-bundle --no-tags --optimized-fetch --prune || xargs -a /tmp/batch1.txt repo sync -c -j6 --no-clone-bundle --no-tags --force-sync
           find .repo -name "*.pack" -delete
-          xargs -a /tmp/batch2.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || xargs -a /tmp/batch2.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
+          xargs -a /tmp/batch2.txt repo sync -c -j10 --no-clone-bundle --no-tags --optimized-fetch --prune || xargs -a /tmp/batch2.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
           find .repo -name "*.pack" -delete
+
+          echo ">>> Waiting for background CCache restore..."
+          set +e
+          wait $CACHE_PID
+          CACHE_STATUS=$?
+          set -e
+          cat /tmp/ccache_restore.log
+          if [ "$CACHE_STATUS" -ne 0 ]; then
+            echo ">>> ERROR: Background CCache restore failed (exit $CACHE_STATUS)."
+            exit 1
+          fi
+          ccache -d ~/evox/.ccache -s || true
           df -h / ~/evox
 
-      - name: Configure Target & Compile (5h00m Pass 1 / 4h45m Pass 2 + Auto Swap Shrink)
+      - name: Configure Target & Compile (5h00m Pass 1 / 4h50m Pass 2 + Soong Tuning + Sniper Mode)
         id: compile
         if: steps.check.outputs.skip != 'true'
+        env:
+          PASS1_MODE: ${{ inputs.pass1_mode || 'sniper' }}
         run: |
           set -e
           cd ~/evox
@@ -159,19 +195,49 @@ jobs:
           # Strip non-existent face-service.oneplus
           grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
 
+          # Inject GOMEMLIMIT=42GiB & GOGC=75 into soong_build invocationEnv to avoid disk-swap thrashing
+          python3 - <<'PY'
+          import pathlib
+
+          soong_go = pathlib.Path("build/soong/ui/build/soong.go")
+          patched = False
+          if soong_go.exists():
+              text = soong_go.read_text(errors="ignore")
+              if '"GOMEMLIMIT"' not in text:
+                  lines = text.splitlines(keepends=True)
+                  out = []
+                  for line in lines:
+                      out.append(line)
+                      stripped = line.strip()
+                      if not patched and stripped in (
+                          "invocationEnv := make(map[string]string)",
+                          "invocationEnv := map[string]string{}",
+                      ):
+                          indent = line[:len(line) - len(line.lstrip())]
+                          out.append(f'{indent}invocationEnv["GOMEMLIMIT"] = "42GiB"\n')
+                          out.append(f'{indent}invocationEnv["GOGC"] = "75"\n')
+                          patched = True
+                  if patched:
+                      soong_go.write_text("".join(out))
+          print(">>> Soong GOMEMLIMIT/GOGC patch applied:", patched)
+          PY
+
+          export GOMEMLIMIT=42GiB
+          export GOGC=75
+
           source build/envsetup.sh
           breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
           rm -rf .repo
           sync
           sudo fstrim -v ~/evox || true
 
-          # 28GB swapfile for soong_build peak (auto-shrunk to 8GB once Ninja starts)
+          # 28GB swapfile safety net for soong_build (auto-shrunk to 8GB once soong_build exits)
           sudo fallocate -l 28G /swapfile2
           sudo chmod 600 /swapfile2
           sudo mkswap /swapfile2
           sudo swapon -p 10 /swapfile2
 
-          # Configure CCache inside Btrfs workspace (18G cap keeps monthly updates single-pass & fast)
+          # Configure CCache inside Btrfs workspace (identical flags -> 100% cache hit compatibility)
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_DIR="$HOME/evox/.ccache"
@@ -181,26 +247,113 @@ jobs:
 
           if [ "${{ matrix.pass }}" = "1" ]; then
             COMPILE_MINS=300
+            USE_SNIPER=$([ "$PASS1_MODE" = "sniper" ] && echo "1" || echo "0")
           else
-            COMPILE_MINS=285
+            COMPILE_MINS=290
+            USE_SNIPER="0"
           fi
           MIN_CUTOFF_SEC=$(( (COMPILE_MINS - 3) * 60 ))
 
           CCACHE_BEFORE=$(du -sm ~/evox/.ccache 2>/dev/null | awk '{print $1}')
           echo "ccache_before=${CCACHE_BEFORE:-0}" >> "$GITHUB_OUTPUT"
           echo "compile_started=true" >> "$GITHUB_OUTPUT"
+          rm -f /tmp/soong_done /tmp/evolution_complete /tmp/evo_objs.txt /tmp/evo_chunk_* /tmp/ninja_inputs.err
           START_TS=$(date +%s)
 
-          echo ">>> Starting compile with ${COMPILE_MINS}m safe cutoff..."
-          timeout --signal=SIGINT --kill-after=2m "${COMPILE_MINS}m" m evolution -j$(nproc) > /tmp/build.log 2>&1 &
+          cat <<'EOF' > /tmp/run_compile.sh
+          #!/usr/bin/env bash
+          set -eo pipefail
+          trap 'exit 143' TERM INT
+          cd ~/evox
+          JOBS=$(nproc)
+
+          if [ "$USE_SNIPER" = "1" ]; then
+            echo ">>> [SNIPER MODE] Step 1/4: Generating Ninja graph via 'm nothing'..."
+            ./build/soong/soong_ui.bash --make-mode nothing
+            touch /tmp/soong_done
+
+            COMBINED_NINJA=$(ls -t out/combined-*.ninja 2>/dev/null | head -n 1 || true)
+            NINJA_BIN="prebuilts/build-tools/linux-x86/bin/ninja"
+            OBJ_COUNT=0
+
+            if [ -n "$COMBINED_NINJA" ] && [ -x "$NINJA_BIN" ]; then
+              echo ">>> [SNIPER MODE] Step 2/4: Extracting reverse-ordered C/C++ .o targets from $COMBINED_NINJA..."
+              "$NINJA_BIN" -o usesphonyoutputs=yes -f "$COMBINED_NINJA" -t inputs -i evolution 2>/tmp/ninja_inputs.err \
+                | sed -E "s/^['\"]//; s/['\"]$//" \
+                | grep -E '^out/[^[:space:]]+\.o$' \
+                | awk '!seen[$0]++' \
+                | tac > /tmp/evo_objs.txt || true
+              OBJ_COUNT=$(wc -l < /tmp/evo_objs.txt || echo 0)
+              if [ "$OBJ_COUNT" -lt 1000 ]; then
+                echo ">>> [SNIPER MODE] Retrying ninja inputs query without -o usesphonyoutputs=yes (prev err: $(head -n 2 /tmp/ninja_inputs.err | tr '\n' ' '))..."
+                "$NINJA_BIN" -f "$COMBINED_NINJA" -t inputs -i evolution 2>>/tmp/ninja_inputs.err \
+                  | sed -E "s/^['\"]//; s/['\"]$//" \
+                  | grep -E '^out/[^[:space:]]+\.o$' \
+                  | awk '!seen[$0]++' \
+                  | tac > /tmp/evo_objs.txt || true
+                OBJ_COUNT=$(wc -l < /tmp/evo_objs.txt || echo 0)
+              fi
+            fi
+
+            if [ "$OBJ_COUNT" -ge 1000 ]; then
+              echo ">>> [SNIPER MODE] Found $OBJ_COUNT C/C++ object files! Compiling back-half first (zero Java/R8/linking)..."
+              split -C 1200K -d -a 3 /tmp/evo_objs.txt /tmp/evo_chunk_
+              CHUNKS=(/tmp/evo_chunk_*)
+              TOTAL_CHUNKS=${#CHUNKS[@]}
+              IDX=0
+              for chunk in "${CHUNKS[@]}"; do
+                IDX=$((IDX + 1))
+                CNT=$(wc -l < "$chunk")
+                echo ">>> [SNIPER MODE] Chunk $IDX/$TOTAL_CHUNKS ($CNT C/C++ objects)..."
+                set +e
+                xargs -d '\n' -r -s 1500000 -a "$chunk" ./build/soong/soong_ui.bash --make-mode -k -j"$JOBS"
+                CHUNK_RC=$?
+                set -e
+                if [ "$CHUNK_RC" -eq 130 ] || [ "$CHUNK_RC" -eq 137 ] || [ "$CHUNK_RC" -eq 143 ] || [ $(( $(date +%s) - START_TS )) -ge "$MIN_CUTOFF_SEC" ]; then
+                  echo ">>> [SNIPER MODE] Cutoff reached during chunk $IDX (exit $CHUNK_RC). Stopping cleanly..."
+                  exit 143
+                elif [ "$CHUNK_RC" -ne 0 ]; then
+                  echo ">>> [SNIPER MODE] Chunk $IDX had a non-fatal target error (exit $CHUNK_RC); continuing cache fill..."
+                fi
+              done
+
+              echo ">>> [SNIPER MODE] Step 3/4: All C/C++ chunks processed! Building bootimage (kernel)..."
+              set +e
+              ./build/soong/soong_ui.bash --make-mode -k -j"$JOBS" bootimage
+              BOOT_RC=$?
+              set -e
+              if [ "$BOOT_RC" -eq 130 ] || [ "$BOOT_RC" -eq 137 ] || [ "$BOOT_RC" -eq 143 ] || [ $(( $(date +%s) - START_TS )) -ge "$MIN_CUTOFF_SEC" ]; then
+                echo ">>> [SNIPER MODE] Cutoff reached during bootimage. Stopping cleanly..."
+                exit 143
+              fi
+
+              echo ">>> [SNIPER MODE] Step 4/4: Starting full evolution build with remaining time..."
+              ./build/soong/soong_ui.bash --make-mode -j"$JOBS" evolution
+              touch /tmp/evolution_complete
+            else
+              echo ">>> [SNIPER MODE] Only $OBJ_COUNT .o targets found; falling back to normal 'm evolution'..."
+              ./build/soong/soong_ui.bash --make-mode -j"$JOBS" evolution
+              touch /tmp/evolution_complete
+            fi
+          else
+            echo ">>> [NORMAL MODE] Starting full 'm evolution'..."
+            ./build/soong/soong_ui.bash --make-mode -j"$JOBS" evolution
+            touch /tmp/evolution_complete
+          fi
+          EOF
+          chmod +x /tmp/run_compile.sh
+
+          echo ">>> Starting compile (mode=$([ "$USE_SNIPER" = "1" ] && echo sniper || echo normal), cutoff=${COMPILE_MINS}m)..."
+          USE_SNIPER="$USE_SNIPER" START_TS="$START_TS" MIN_CUTOFF_SEC="$MIN_CUTOFF_SEC" \
+            timeout --signal=SIGTERM --kill-after=2m "${COMPILE_MINS}m" bash /tmp/run_compile.sh > /tmp/build.log 2>&1 &
           BUILD_PID=$!
 
           SWAP_SHRUNK=0
           while kill -0 $BUILD_PID 2>/dev/null; do
             sleep 60
-            # Reclaim +20GB physical disk once soong_build exits and Ninja (10000+ targets) is compiling
-            if [ "$SWAP_SHRUNK" -eq 0 ] && ! pgrep -x soong_build >/dev/null && tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -qE '\[[[:space:]]*[0-9]+% [0-9]+/[0-9]{5,}\]'; then
-              echo ">>> Ninja compilation active! Shrinking /swapfile2 (28G -> 8G) to reclaim +20GB disk..."
+            # Reclaim +20GB physical disk once soong_build exits
+            if [ "$SWAP_SHRUNK" -eq 0 ] && ! pgrep -x soong_build >/dev/null && { [ -f /tmp/soong_done ] || tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -qE '\[[[:space:]]*[0-9]+% [0-9]+/[0-9]{5,}\]'; }; then
+              echo ">>> soong_build finished! Shrinking /swapfile2 (28G -> 8G) to reclaim +20GB disk..."
               if sudo swapoff /swapfile2 2>/dev/null; then
                 sudo rm -f /swapfile2
                 sudo fallocate -l 8G /swapfile2
@@ -223,10 +376,10 @@ jobs:
           ELAPSED=$(( $(date +%s) - START_TS ))
           ccache -s || true
 
-          if [ $BUILD_STATUS -eq 0 ]; then
+          if [ $BUILD_STATUS -eq 0 ] && [ -f /tmp/evolution_complete ]; then
             echo "build_done=true" >> "$GITHUB_OUTPUT"
             echo ">>> BUILD COMPLETED SUCCESSFULLY!"
-          elif [ $BUILD_STATUS -eq 124 ] || { [ $BUILD_STATUS -eq 137 ] && [ $ELAPSED -ge $MIN_CUTOFF_SEC ]; }; then
+          elif [ $BUILD_STATUS -eq 124 ] || { { [ $BUILD_STATUS -eq 130 ] || [ $BUILD_STATUS -eq 137 ] || [ $BUILD_STATUS -eq 143 ]; } && [ $ELAPSED -ge $MIN_CUTOFF_SEC ]; }; then
             echo "build_done=false" >> "$GITHUB_OUTPUT"
             echo ">>> Safe ${COMPILE_MINS}m cutoff reached. Saving ccache for next pass..."
           else
