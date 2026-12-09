@@ -139,7 +139,7 @@ jobs:
           find .repo -name "*.pack" -delete
           df -h / ~/evox
 
-      - name: Configure Target & Compile (With 4h30m Safe Cutoff + Auto Swap Shrink)
+      - name: Configure Target & Compile (5h00m Pass 1 / 4h45m Pass 2 + Auto Swap Shrink)
         id: compile
         if: steps.check.outputs.skip != 'true'
         run: |
@@ -179,13 +179,20 @@ jobs:
           ccache -o compression=true
           export JAVA_TOOL_OPTIONS="-Xmx4g"
 
+          if [ "${{ matrix.pass }}" = "1" ]; then
+            COMPILE_MINS=300
+          else
+            COMPILE_MINS=285
+          fi
+          MIN_CUTOFF_SEC=$(( (COMPILE_MINS - 3) * 60 ))
+
           CCACHE_BEFORE=$(du -sm ~/evox/.ccache 2>/dev/null | awk '{print $1}')
           echo "ccache_before=${CCACHE_BEFORE:-0}" >> "$GITHUB_OUTPUT"
           echo "compile_started=true" >> "$GITHUB_OUTPUT"
           START_TS=$(date +%s)
 
-          # Run build with 270-minute (4h 30m) safe cutoff + 2m kill guard
-          timeout --signal=SIGINT --kill-after=2m 270m m evolution -j$(nproc) > /tmp/build.log 2>&1 &
+          echo ">>> Starting compile with ${COMPILE_MINS}m safe cutoff..."
+          timeout --signal=SIGINT --kill-after=2m "${COMPILE_MINS}m" m evolution -j$(nproc) > /tmp/build.log 2>&1 &
           BUILD_PID=$!
 
           SWAP_SHRUNK=0
@@ -219,9 +226,9 @@ jobs:
           if [ $BUILD_STATUS -eq 0 ]; then
             echo "build_done=true" >> "$GITHUB_OUTPUT"
             echo ">>> BUILD COMPLETED SUCCESSFULLY!"
-          elif [ $BUILD_STATUS -eq 124 ] || { [ $BUILD_STATUS -eq 137 ] && [ $ELAPSED -ge 16000 ]; }; then
+          elif [ $BUILD_STATUS -eq 124 ] || { [ $BUILD_STATUS -eq 137 ] && [ $ELAPSED -ge $MIN_CUTOFF_SEC ]; }; then
             echo "build_done=false" >> "$GITHUB_OUTPUT"
-            echo ">>> Safe 4h30m cutoff reached. Saving ccache for next pass..."
+            echo ">>> Safe ${COMPILE_MINS}m cutoff reached. Saving ccache for next pass..."
           else
             echo "=== BUILD FAILED (exit $BUILD_STATUS) - LAST 80 LINES ==="
             tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | tail -n 80
