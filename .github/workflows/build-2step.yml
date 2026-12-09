@@ -157,7 +157,7 @@ jobs:
           ccache -d ~/evox/.ccache -s || true
           df -h / ~/evox
 
-      - name: Configure Target & Compile (Dynamic Max-Time + Soong Tuning + Fixed Direct-Ninja Sniper)
+      - name: Configure Target & Compile (Dynamic Max-Time + Soong/Dexpreopt Tuning + Direct-Ninja Sniper)
         id: compile
         if: steps.check.outputs.skip != 'true'
         env:
@@ -167,6 +167,12 @@ jobs:
           set -e
           cd ~/evox
           sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
+
+          # Skip app/GMS dexpreopt on CI (keeps boot_image & system_server intact for Android 17 ART safety)
+          # Appended at end so inherited makefiles cannot overwrite them
+          printf '\nDONT_DEXPREOPT_PREBUILTS := true\nWITH_DEXPREOPT_BOOT_IMG_AND_SYSTEM_SERVER_ONLY := true\n' >> device/oneplus/lemonades/lineage_lemonades.mk
+          export DONT_DEXPREOPT_PREBUILTS=true
+          export WITH_DEXPREOPT_BOOT_IMG_AND_SYSTEM_SERVER_ONLY=true
 
           # Auto-fix missing fingerprint-service.oneplus
           if ! grep -rn 'name: "android.hardware.biometrics.fingerprint-service.oneplus"' device/ hardware/ vendor/ 2>/dev/null; then
