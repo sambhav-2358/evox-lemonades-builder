@@ -241,7 +241,7 @@ jobs:
           fi
 
           NOW_TS=$(date +%s)
-          ELAPSED_SETUP_MINS=$(( (NOW_TS - JOB_START_TS + 59) / 60 ))
+          ELAPSED_SETUP_MINS=$(( (NOW_TS - ${JOB_START_TS:-$NOW_TS} + 59) / 60 ))
           COMPILE_MINS=$(( 360 - ELAPSED_SETUP_MINS - POST_RESERVE_MINS ))
           if [ "$COMPILE_MINS" -lt 240 ]; then
             COMPILE_MINS=240
@@ -295,6 +295,8 @@ jobs:
 
             if [ "$OBJ_COUNT" -ge 1000 ]; then
               echo ">>> [SNIPER MODE] Found $OBJ_COUNT C/C++ object files! Compiling back-half directly via Ninja..."
+              mkdir -p out/soong/.temp
+              export TMPDIR="$PWD/out/soong/.temp"
               split -C 1200K -d -a 3 /tmp/evo_objs.txt /tmp/evo_chunk_
               CHUNKS=(/tmp/evo_chunk_*)
               TOTAL_CHUNKS=${#CHUNKS[@]}
