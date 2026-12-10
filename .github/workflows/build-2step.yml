@@ -1,10 +1,10 @@
-name: Build Evolution X (Android 17 GMS) - Turbo Auto-Chained
+name: Build Evolution X (Android 17 GMS) - Turbo Overnight
 
 on:
   workflow_dispatch:
     inputs:
       pass1_mode:
-        description: "Pass 1 mode: sniper (C/C++ reverse cache fill first) or normal"
+        description: "Pass 1 mode: sniper (C/C++ reverse cache fill first) or normal (full build)"
         type: choice
         default: sniper
         options:
@@ -17,8 +17,12 @@ on:
         options:
           - fastboot
           - ota_zip
+      use_d8:
+        description: "Use D8 instead of R8 via SOONG_PARTIAL_COMPILE (saves 25-45m)"
+        type: boolean
+        default: true
       auto_abort_dud:
-        description: "Auto-fail job in first 20s if VM CPU benchmark scores as a slow dud"
+        description: "Auto-fail job in first 20s if VM scores as a dud (keep false for unattended overnight)"
         type: boolean
         default: false
 
@@ -33,7 +37,7 @@ jobs:
       max-parallel: 1
       fail-fast: true
       matrix:
-        pass: [1, 2]
+        pass: [1, 2, 3]
 
     steps:
       - name: Check If ROM Already Built, Record Start Time & 15s VM Speed Probe
@@ -48,7 +52,7 @@ jobs:
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${{ github.repository }}/releases/tags/evox-a17-gms-${{ github.run_number }}")
           if [ "$HTTP_CODE" = "200" ]; then
-            echo ">>> ROM already released in Pass 1! Skipping Pass 2."
+            echo ">>> ROM already released in an earlier pass! Skipping Pass ${{ matrix.pass }}."
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -59,7 +63,7 @@ jobs:
           CORES=$(nproc)
           STEAL=$(vmstat 1 2 | awk 'END{print $17}')
           SCORE=$(openssl speed -multi "$CORES" -seconds 4 sha256 2>/dev/null | awk '/^evp /{print int($NF)}' || echo 0)
-          echo ">>> [VM PROBE] CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL:-0}% | SHA256-16k Score: ${SCORE} kB/s"
+          echo ">>> [VM PROBE] Pass ${{ matrix.pass }} | CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL:-0}% | SHA256-16k: ${SCORE} kB/s"
           if [ "${SCORE:-0}" -ge 2500000 ]; then
             echo ">>> [VM GRADE] [S-TIER] Fast silicon — KEEP THIS RUNNER!"
           elif [ "${SCORE:-0}" -ge 1500000 ]; then
@@ -76,7 +80,7 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         uses: actions/checkout@v4
 
-      - name: Fast Parallel Cleanup, 36GB ZRAM, MGLRU, Optimized Btrfs & Build Tools
+      - name: Fast Parallel Cleanup, 36GB ZRAM, MGLRU, Space-Safe Btrfs & Build Tools
         if: steps.check.outputs.skip != 'true'
         run: |
           set -e
@@ -101,7 +105,7 @@ jobs:
             squashfs-tools xsltproc zip zlib1g-dev python3-mako zstd ca-certificates
           gh --version
 
-          # 36GB zstd ZRAM (keeps nearly all of soong_build inside fast compressed RAM)
+          # 36GB zstd ZRAM (holds peak ~32Gi soong_build heap in fast compressed RAM instead of SSD swap)
           if ! sudo modprobe zram 2>/dev/null; then
             sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
             sudo modprobe zram
@@ -110,7 +114,7 @@ jobs:
           sudo mkswap "$ZDEV"
           sudo swapon -p 100 "$ZDEV"
 
-          # Kernel VM, page-fault, MGLRU & dirty-cache tuning
+          # Kernel VM, page-fault, MGLRU & dirty-writeback tuning
           echo 7 | sudo tee /sys/kernel/mm/lru_gen/enabled >/dev/null 2>&1 || true
           sudo sysctl -w \
             vm.swappiness=180 \
@@ -122,11 +126,12 @@ jobs:
             vm.dirty_expire_centisecs=6000 \
             2>/dev/null || sudo sysctl -w vm.swappiness=100 vm.page-cluster=0
 
-          # 250GB sparse Btrfs loopback: heuristic compress=zstd:1 (skips already-compressed jars/apks/ccache) + commit=120
+          # 250GB sparse Btrfs loopback (keeps compress-force=zstd:1 so out/ never runs out of physical disk)
           sudo truncate -s 250G /btrfs_build.img
           sudo mkfs.btrfs -q /btrfs_build.img
           mkdir -p ~/evox
-          sudo mount -o loop,compress=zstd:1,noatime,nodiratime,commit=120,ssd,space_cache=v2,discard=async /btrfs_build.img ~/evox
+          sudo mount -o loop,compress-force=zstd:1,noatime,nodiratime,commit=120,ssd,space_cache=v2,discard=async /btrfs_build.img ~/evox \
+            || sudo mount -o loop,compress-force=zstd:1,noatime,discard=async /btrfs_build.img ~/evox
           sudo chown -R $USER:$USER ~/evox
 
           mkdir -p ~/bin ~/evox/.ccache
@@ -145,8 +150,7 @@ jobs:
         run: |
           set -eo pipefail
 
-          # Download ccache release into rootfs (/tmp/ccache_dl) in background while repo syncs into Btrfs
-          # Zero Btrfs I/O contention, saves 2-4 minutes of wall-clock time
+          # Download ccache archive into rootfs (/tmp/ccache_dl) in background while repo syncs into Btrfs
           (
             set -eo pipefail
             LATEST_CACHE_TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=100" | python3 -c 'import json,sys; rels=[r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; print(rels[0] if rels else "")')
@@ -182,17 +186,17 @@ jobs:
           CCACHE_DL_PID=$!
 
           cd ~/evox
-          # Exclude macOS (darwin) prebuilts to save sync time, disk space, and soong_build parsing
+          # Exclude macOS (darwin) host prebuilts to cut sync time, disk usage, and soong_build parsing
           eatmydata repo init -u https://github.com/Evolution-X/manifest -b cnb -g default,-darwin --git-lfs --depth=1
           mkdir -p .repo/local_manifests
           cp "$GITHUB_WORKSPACE/lemonades.xml" .repo/local_manifests/lemonades.xml
 
-          # Space-safe 2-batch sync with eatmydata (eliminates fsync stalls) at -j12 with -j4 fallback
+          # Space-safe 2-batch sync with eatmydata at proven -j8 speed (avoids GitHub 429 rate-limits)
           repo manifest -o /tmp/resolved.xml
           python3 -c 'import xml.etree.ElementTree as ET; paths=sorted({p.get("path") or p.get("name") for p in ET.parse("/tmp/resolved.xml").findall(".//project") if (p.get("path") or p.get("name"))}); open("/tmp/batch1.txt","w").write("\n".join(p for p in paths if not p.startswith("prebuilts/"))+"\n"); open("/tmp/batch2.txt","w").write("\n".join(p for p in paths if p.startswith("prebuilts/"))+"\n")'
-          eatmydata xargs -a /tmp/batch1.txt repo sync -c -j12 --no-clone-bundle --no-tags --optimized-fetch --prune || eatmydata xargs -a /tmp/batch1.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
+          eatmydata xargs -a /tmp/batch1.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || eatmydata xargs -a /tmp/batch1.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
           find .repo -name "*.pack" -delete
-          eatmydata xargs -a /tmp/batch2.txt repo sync -c -j12 --no-clone-bundle --no-tags --optimized-fetch --prune || eatmydata xargs -a /tmp/batch2.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
+          eatmydata xargs -a /tmp/batch2.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || eatmydata xargs -a /tmp/batch2.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
           find .repo -name "*.pack" -delete
 
           # Wait for background ccache download, verify success, then extract cleanly with multi-threaded zstd
@@ -215,12 +219,13 @@ jobs:
           ccache -d ~/evox/.ccache -s || true
           df -h / ~/evox
 
-      - name: Configure Target & Compile (Turbo Flags + Soong Tuning + Sniper/Fastboot)
+      - name: Configure Target & Compile (D8 + Locales + Turbo Flags + Sniper/Fastboot)
         id: compile
         if: steps.check.outputs.skip != 'true'
         env:
           PASS1_MODE: ${{ inputs.pass1_mode || 'sniper' }}
           OUTPUT_MODE: ${{ inputs.output_mode || 'fastboot' }}
+          USE_D8: ${{ inputs.use_d8 }}
           JOB_START_TS: ${{ steps.check.outputs.job_start_ts }}
         run: |
           set -e
@@ -229,7 +234,7 @@ jobs:
           # Device base flags
           sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
 
-          # Append safe build speedups + chosen #3 (dexpreopt trim) & #5 (strip Java/ART debug info)
+          # Append chosen #3 (dexpreopt trim), #5 (strip Java/ART debug info) & safe build skips
           cat <<'MK' >> device/oneplus/lemonades/lineage_lemonades.mk
 
           # --- CI Speed & Resource Optimizations ---
@@ -242,25 +247,27 @@ jobs:
           CUSTOM_LOCALES :=
           MK
 
-          # Chosen #2: Trim 100+ locales to English (en_US en_IN) safely
+          # Chosen #2: Trim 100+ locales to English (en_US en_IN) safely without touching density tags
           python3 - <<'PY'
           import pathlib, re
 
           for rel in (
               "build/make/target/product/languages_default.mk",
               "build/make/target/product/languages_full.mk",
+              "build/make/target/product/locales_full.mk",
           ):
               p = pathlib.Path(rel)
               if p.exists():
                   text = p.read_text(errors="ignore")
-                  new_text = re.sub(
-                      r"PRODUCT_LOCALES\s*:=\s*(?:[^\n\\]*\\\n)*[^\n]*",
-                      "PRODUCT_LOCALES := en_US en_IN",
+                  new_text, n = re.subn(
+                      r"PRODUCT_LOCALES\s*([:+]?=)\s*(?:[^\n\\]*\\\n)*[^\n]*",
+                      r"PRODUCT_LOCALES \1 en_US en_IN",
                       text,
                       count=1,
                   )
-                  p.write_text(new_text)
-                  print(">>> Trimmed locales in:", rel)
+                  if n:
+                      p.write_text(new_text)
+                      print(">>> Trimmed locales in:", rel)
           PY
 
           # Auto-fix missing fingerprint-service.oneplus
@@ -275,7 +282,7 @@ jobs:
           # Strip non-existent face-service.oneplus
           grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
 
-          # Patch soong_build invocationEnv: GOMEMLIMIT=34GiB & GOGC=60 keeps Go heap inside 36G ZRAM instead of slow SSD swap
+          # Patch soong_build invocationEnv: GOMEMLIMIT=36GiB & GOGC=70 matches 36G ZRAM without GC thrashing
           python3 - <<'PY'
           import pathlib
 
@@ -294,18 +301,18 @@ jobs:
                           "invocationEnv := map[string]string{}",
                       ):
                           indent = line[:len(line) - len(line.lstrip())]
-                          out.append(f'{indent}invocationEnv["GOMEMLIMIT"] = "34GiB"\n')
-                          out.append(f'{indent}invocationEnv["GOGC"] = "60"\n')
+                          out.append(f'{indent}invocationEnv["GOMEMLIMIT"] = "36GiB"\n')
+                          out.append(f'{indent}invocationEnv["GOGC"] = "70"\n')
                           patched = True
                   if patched:
                       soong_go.write_text("".join(out))
-          print(">>> Soong GOMEMLIMIT=34GiB / GOGC=60 patch applied:", patched)
+          print(">>> Soong GOMEMLIMIT=36GiB / GOGC=70 patch applied:", patched)
           PY
 
-          export GOMEMLIMIT=34GiB
-          export GOGC=60
+          export GOMEMLIMIT=36GiB
+          export GOGC=70
 
-          # Zero-loss AOSP developer-check skips (keeps R8 intact; does NOT turn on use_d8)
+          # Safe AOSP developer-check skips
           export DONT_DEXPREOPT_PREBUILTS=true
           export WITH_DEXPREOPT_BOOT_IMG_AND_SYSTEM_SERVER_ONLY=true
           export DISABLE_STUB_VALIDATION=true
@@ -313,10 +320,29 @@ jobs:
           export RUN_ERROR_PRONE=false
           export WITHOUT_CHECK_API=true
           export SKIP_BOOT_JARS_CHECK=true
-          if grep -q '"api_lint"' build/soong/android/config.go 2>/dev/null; then
-            export SOONG_PARTIAL_COMPILE="false,-api_lint"
-            echo ">>> Enabled SOONG_PARTIAL_COMPILE=false,-api_lint (R8 preserved)"
-          fi
+
+          # Safely detect & enable SOONG_PARTIAL_COMPILE (use_d8 + verified sub-flags only)
+          eval "$(python3 - <<'PY'
+          import os, pathlib
+
+          use_d8 = os.environ.get("USE_D8", "true").lower() == "true"
+          cfg = pathlib.Path("build/soong/android/config.go")
+          text = cfg.read_text(errors="ignore") if cfg.exists() else ""
+
+          if "SOONG_PARTIAL_COMPILE" in text and use_d8:
+              flags = ["true"]
+              if 'case "disable_stub_validation":' in text:
+                  flags.append("disable_stub_validation")
+              if 'case "disable_api_lint":' in text:
+                  flags.append("disable_api_lint")
+              if "SOONG_USE_PARTIAL_COMPILE" in text:
+                  print('export SOONG_USE_PARTIAL_COMPILE=true')
+              print(f'export SOONG_PARTIAL_COMPILE="{",".join(flags)}"')
+              print(f'echo ">>> Enabled Soong Partial Compile (D8): SOONG_PARTIAL_COMPILE={",".join(flags)}"')
+          else:
+              print('echo ">>> Soong Partial Compile (D8) disabled or unsupported in this tree."')
+          PY
+          )"
 
           source build/envsetup.sh
           breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
@@ -335,24 +361,24 @@ jobs:
           export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_DIR="$HOME/evox/.ccache"
           ccache -M 22G
-          ccache -o compression=true
-          ccache -o compression_level=1
-          ccache -o inode_cache=true
+          ccache -o compression=true || true
+          ccache -o compression_level=1 || true
+          ccache -o inode_cache=true || true
           export JAVA_TOOL_OPTIONS="-Xmx4g"
 
-          # Select final make target: fastboot ('droid', skips OTA payload compression) vs ota_zip ('evolution')
+          # Select final make target: fastboot ('droid', skips 15-25m OTA payload compression) vs ota_zip ('evolution')
           if [ "$OUTPUT_MODE" = "fastboot" ]; then
             BUILD_TARGET="droid"
           else
             BUILD_TARGET="evolution"
           fi
 
-          # Tighter dynamic cutoff reserves: 18m on Pass 1 (cache save), 14m on Pass 2 (ROM upload first, cache if time allows)
+          # Dynamic cutoff reserves: 18m on Pass 1 (cache save), 16m on Pass 2/3 (ROM upload first, cache if time allows)
           if [ "${{ matrix.pass }}" = "1" ]; then
             POST_RESERVE_MINS=18
             USE_SNIPER=$([ "$PASS1_MODE" = "sniper" ] && echo "1" || echo "0")
           else
-            POST_RESERVE_MINS=14
+            POST_RESERVE_MINS=16
             USE_SNIPER="0"
           fi
 
@@ -363,7 +389,7 @@ jobs:
             COMPILE_MINS=240
           fi
           MIN_CUTOFF_SEC=$(( (COMPILE_MINS - 3) * 60 ))
-          echo ">>> Dynamic Timer: Setup=${ELAPSED_SETUP_MINS}m | Reserve=${POST_RESERVE_MINS}m | Compile=${COMPILE_MINS}m | Target=${BUILD_TARGET} | Sniper=${USE_SNIPER}"
+          echo ">>> Dynamic Timer: Pass=${{ matrix.pass }} | Setup=${ELAPSED_SETUP_MINS}m | Reserve=${POST_RESERVE_MINS}m | Compile=${COMPILE_MINS}m | Target=${BUILD_TARGET} | Sniper=${USE_SNIPER}"
 
           CCACHE_BEFORE=$(du -sm ~/evox/.ccache 2>/dev/null | awk '{print $1}')
           echo "ccache_before=${CCACHE_BEFORE:-0}" >> "$GITHUB_OUTPUT"
@@ -434,7 +460,7 @@ jobs:
                 fi
               done
 
-              echo ">>> [SNIPER MODE] Step 3/4: Pre-warming kernel & boot/dtbo into ccache..."
+              echo ">>> [SNIPER MODE] Step 3/4: Pre-warming kernel & bootimage into ccache..."
               set +e
               ./build/soong/soong_ui.bash --make-mode -k -j"$JOBS" bootimage
               BOOT_RC=$?
@@ -531,8 +557,8 @@ jobs:
           OUT_DIR="/home/runner/evox/out/target/product/lemonades"
           mkdir -p /tmp/rom_release
 
-          for img in boot.img recovery.img dtbo.img vendor_boot.img vbmeta.img vbmeta_system.img vbmeta_vendor.img; do
-            [ -f "$OUT_DIR/$img" ] && cp "$OUT_DIR/$img" /tmp/rom_release/
+          for f in boot.img recovery.img dtbo.img vendor_boot.img vbmeta.img vbmeta_system.img vbmeta_vendor.img super_empty.img android-info.txt; do
+            [ -f "$OUT_DIR/$f" ] && cp "$OUT_DIR/$f" /tmp/rom_release/
           done
 
           if [ "$OUTPUT_MODE" = "fastboot" ]; then
@@ -542,9 +568,8 @@ jobs:
               exit 1
             fi
 
-            # Pack logical/dynamic partition images rapidly with multi-threaded zstd -1
             IMG_LIST=()
-            for p in system.img system_ext.img product.img vendor.img odm.img super_empty.img; do
+            for p in system.img system_ext.img product.img vendor.img odm.img; do
               [ -f "$OUT_DIR/$p" ] && IMG_LIST+=("$p")
             done
             echo ">>> Packing fastboot logical images: ${IMG_LIST[*]}"
@@ -556,7 +581,7 @@ jobs:
               mv "/tmp/rom_release/${ARCHIVE_BASE}.partaa" "/tmp/rom_release/${ARCHIVE_BASE}"
             fi
 
-            RELEASE_NOTES="Fastboot build (m droid). Extract logical images (if split: cat *.part* | tar --zstd -xf -). Flash boot/dtbo/vbmeta/recovery in bootloader, then 'fastboot reboot fastboot' (fastbootd) and flash system, system_ext, product, vendor, odm images. Format data if clean flashing."
+            RELEASE_NOTES="Fastboot build (m droid). Extract logical images (if split: cat *.part* | tar --zstd -xf -). 1) In bootloader: flash boot, dtbo, vbmeta, vbmeta_system, recovery. 2) Run 'fastboot reboot fastboot' (fastbootd). 3) Optional if partition resize errors occur: 'fastboot wipe-super super_empty.img'. 4) Flash system, system_ext, product, vendor, odm images. 5) Format data for clean flash."
           else
             ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "EvolutionX-*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
             if [ -z "$ROM_ZIPS" ]; then
