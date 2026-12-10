@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       pass1_mode:
-        description: "Pass 1 mode: sniper (C/C++ reverse cache fill first) or normal (full build)"
+        description: "Pass 1 mode: sniper (C/C++ reverse cache fill + early handoff) or normal"
         type: choice
         default: sniper
         options:
@@ -110,7 +110,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
             sudo modprobe zram
           fi
-          ZDEV=$(sudo zramctl --find --algorithm zstd --size 36G)
+          ZDEV=$(sudo zramctl --find --algorithm zstd --size 36G || sudo zramctl --find --algorithm zstd --size 32G)
           sudo mkswap "$ZDEV"
           sudo swapon -p 100 "$ZDEV"
 
@@ -144,6 +144,7 @@ jobs:
           df -h / ~/evox
 
       - name: Repo Sync (-darwin Pruned) + Overlapped CCache Download & Fast Extract
+        id: sync
         if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -151,6 +152,7 @@ jobs:
           set -eo pipefail
 
           # Download ccache archive into rootfs (/tmp/ccache_dl) in background while repo syncs into Btrfs
+          rm -f /tmp/cache_from_repo
           (
             set -eo pipefail
             LATEST_CACHE_TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=100" | python3 -c 'import json,sys; rels=[r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; print(rels[0] if rels else "")')
@@ -171,6 +173,7 @@ jobs:
                 echo ">>> [BG-CACHE] ERROR: Failed to download $LATEST_CACHE_TAG after 3 attempts."
                 exit 1
               fi
+              touch /tmp/cache_from_repo
             else
               echo ">>> [BG-CACHE] No cache in this repo yet. Checking seed cache..."
               SEED_BASE="https://github.com/sambhav2358/evox-lemondes-builder/releases/download/ccache-store"
@@ -216,16 +219,21 @@ jobs:
             rm -rf /tmp/ccache_dl
             echo ">>> CCache restore complete!"
           fi
+          if [ -f /tmp/cache_from_repo ]; then
+            echo "cache_restored=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "cache_restored=false" >> "$GITHUB_OUTPUT"
+          fi
           ccache -d ~/evox/.ccache -s || true
           df -h / ~/evox
 
-      - name: Configure Target & Compile (D8 + Locales + Turbo Flags + Sniper/Fastboot)
+      - name: Configure Target & Compile (D8 + Locales + Early Handoff Sniper + Fastboot)
         id: compile
         if: steps.check.outputs.skip != 'true'
         env:
           PASS1_MODE: ${{ inputs.pass1_mode || 'sniper' }}
           OUTPUT_MODE: ${{ inputs.output_mode || 'fastboot' }}
-          USE_D8: ${{ inputs.use_d8 }}
+          USE_D8: ${{ inputs.use_d8 != false && 'true' || 'false' }}
           JOB_START_TS: ${{ steps.check.outputs.job_start_ts }}
         run: |
           set -e
@@ -234,7 +242,7 @@ jobs:
           # Device base flags
           sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
 
-          # Append chosen #3 (dexpreopt trim), #5 (strip Java/ART debug info) & safe build skips
+          # Append dexpreopt trim, Java/ART debug strip & safe AOSP build skips
           cat <<'MK' >> device/oneplus/lemonades/lineage_lemonades.mk
 
           # --- CI Speed & Resource Optimizations ---
@@ -247,7 +255,7 @@ jobs:
           CUSTOM_LOCALES :=
           MK
 
-          # Chosen #2: Trim 100+ locales to English (en_US en_IN) safely without touching density tags
+          # Trim 100+ locales to English (en_US en_IN) safely without touching density tags
           python3 - <<'PY'
           import pathlib, re
 
@@ -255,15 +263,19 @@ jobs:
               "build/make/target/product/languages_default.mk",
               "build/make/target/product/languages_full.mk",
               "build/make/target/product/locales_full.mk",
+              "build/make/target/product/locales_defaults.mk",
           ):
               p = pathlib.Path(rel)
               if p.exists():
                   text = p.read_text(errors="ignore")
+                  def repl(m):
+                      if "dpi" in m.group(0).lower():
+                          return m.group(0)
+                      return f"PRODUCT_LOCALES {m.group(1)} en_US en_IN"
                   new_text, n = re.subn(
                       r"PRODUCT_LOCALES\s*([:+]?=)\s*(?:[^\n\\]*\\\n)*[^\n]*",
-                      r"PRODUCT_LOCALES \1 en_US en_IN",
+                      repl,
                       text,
-                      count=1,
                   )
                   if n:
                       p.write_text(new_text)
@@ -321,26 +333,48 @@ jobs:
           export WITHOUT_CHECK_API=true
           export SKIP_BOOT_JARS_CHECK=true
 
-          # Safely detect & enable SOONG_PARTIAL_COMPILE (use_d8 + verified sub-flags only)
+          # Strictly verify exact SOONG_PARTIAL_COMPILE tokens in tree so soong_build can never panic
           eval "$(python3 - <<'PY'
-          import os, pathlib
+          import glob, os, pathlib
 
           use_d8 = os.environ.get("USE_D8", "true").lower() == "true"
-          cfg = pathlib.Path("build/soong/android/config.go")
-          text = cfg.read_text(errors="ignore") if cfg.exists() else ""
+          if not use_d8:
+              print('echo ">>> Soong Partial Compile (D8) disabled by user input."')
+              raise SystemExit(0)
 
-          if "SOONG_PARTIAL_COMPILE" in text and use_d8:
-              flags = ["true"]
-              if 'case "disable_stub_validation":' in text:
-                  flags.append("disable_stub_validation")
-              if 'case "disable_api_lint":' in text:
-                  flags.append("disable_api_lint")
-              if "SOONG_USE_PARTIAL_COMPILE" in text:
-                  print('export SOONG_USE_PARTIAL_COMPILE=true')
-              print(f'export SOONG_PARTIAL_COMPILE="{",".join(flags)}"')
-              print(f'echo ">>> Enabled Soong Partial Compile (D8): SOONG_PARTIAL_COMPILE={",".join(flags)}"')
+          go_files = sorted(glob.glob("build/soong/android/*.go"))
+          combined = ""
+          has_pc = False
+          has_use_pc = False
+          for f in go_files:
+              txt = pathlib.Path(f).read_text(errors="ignore")
+              if "SOONG_PARTIAL_COMPILE" in txt:
+                  has_pc = True
+                  combined += "\n" + txt
+              if "SOONG_USE_PARTIAL_COMPILE" in txt:
+                  has_use_pc = True
+
+          if not has_pc:
+              print('echo ">>> SOONG_PARTIAL_COMPILE not found in this tree; skipping."')
+              raise SystemExit(0)
+
+          verified = []
+          for tok in ("use_d8", "disable_stub_validation", "disable_api_lint"):
+              if f'"{tok}"' in combined:
+                  verified.append(tok)
+
+          if verified:
+              val = ",".join(verified)
+          elif 'case "true":' in combined or '== "true"' in combined:
+              val = "true"
           else:
-              print('echo ">>> Soong Partial Compile (D8) disabled or unsupported in this tree."')
+              print('echo ">>> No matching SOONG_PARTIAL_COMPILE tokens verified; skipping safely."')
+              raise SystemExit(0)
+
+          if has_use_pc:
+              print('export SOONG_USE_PARTIAL_COMPILE=true')
+          print(f'export SOONG_PARTIAL_COMPILE="{val}"')
+          print(f'echo ">>> Enabled verified Soong Partial Compile: SOONG_PARTIAL_COMPILE={val}"')
           PY
           )"
 
@@ -395,7 +429,8 @@ jobs:
           echo "ccache_before=${CCACHE_BEFORE:-0}" >> "$GITHUB_OUTPUT"
           echo "compile_started=true" >> "$GITHUB_OUTPUT"
           echo "build_target=${BUILD_TARGET}" >> "$GITHUB_OUTPUT"
-          rm -f /tmp/soong_done /tmp/build_complete /tmp/evo_objs.txt /tmp/evo_chunk_* /tmp/ninja_inputs.err
+          rm -f /tmp/soong_done /tmp/build_complete /tmp/sniper_early_handoff /tmp/evo_objs.txt /tmp/evo_chunk_* /tmp/ninja_inputs.err
+          touch /tmp/compile_start_marker
           START_TS=$(date +%s)
 
           cat <<'EOF' > /tmp/run_compile.sh
@@ -417,30 +452,63 @@ jobs:
 
             if [ -n "$COMBINED_NINJA" ] && [ -x "$NINJA_BIN" ]; then
               echo ">>> [SNIPER MODE] Step 2/4: Extracting reverse-ordered C/C++ .o targets for '$BUILD_TARGET'..."
+
+              # Method 1: Fast ninja -t inputs -i (with and without -o usesphonyoutputs=yes)
+              set +e
               "$NINJA_BIN" -o usesphonyoutputs=yes -f "$COMBINED_NINJA" -t inputs -i "$BUILD_TARGET" 2>/tmp/ninja_inputs.err \
                 | sed -E "s/^['\"]//; s/['\"]$//" \
                 | grep -E '^out/[^[:space:]]+\.o$' \
                 | awk '!seen[$0]++' \
-                | tac > /tmp/evo_objs.txt || true
-              OBJ_COUNT=$(wc -l < /tmp/evo_objs.txt || echo 0)
+                | tac > /tmp/evo_objs.txt
+              OBJ_COUNT=$(wc -l < /tmp/evo_objs.txt 2>/dev/null || echo 0)
               if [ "$OBJ_COUNT" -ge 1000 ]; then
                 NINJA_FLAGS="-o usesphonyoutputs=yes"
               else
-                echo ">>> [SNIPER MODE] Retrying ninja inputs query without -o usesphonyoutputs=yes..."
                 "$NINJA_BIN" -f "$COMBINED_NINJA" -t inputs -i "$BUILD_TARGET" 2>>/tmp/ninja_inputs.err \
                   | sed -E "s/^['\"]//; s/['\"]$//" \
                   | grep -E '^out/[^[:space:]]+\.o$' \
                   | awk '!seen[$0]++' \
-                  | tac > /tmp/evo_objs.txt || true
-                OBJ_COUNT=$(wc -l < /tmp/evo_objs.txt || echo 0)
+                  | tac > /tmp/evo_objs.txt
+                OBJ_COUNT=$(wc -l < /tmp/evo_objs.txt 2>/dev/null || echo 0)
               fi
+
+              # Method 2 (Bulletproof fallback): ninja dry-run (-n -v) extracts exact clang/clang++ .o targets in build order
+              if [ "$OBJ_COUNT" -lt 1000 ]; then
+                echo ">>> [SNIPER MODE] -t inputs yielded $OBJ_COUNT targets; running bulletproof ninja -n -v extractor..."
+                for FLAG_TRY in "-o usesphonyoutputs=yes" ""; do
+                  "$NINJA_BIN" $FLAG_TRY -f "$COMBINED_NINJA" -n -v "$BUILD_TARGET" 2>>/tmp/ninja_inputs.err \
+                    | python3 -c '
+          import re, sys
+          seen = set()
+          objs = []
+          pat = re.compile(r"(?:^|\s)-o\s+[\x27\"]?(out/[^\s\x27\"]+\.o)[\x27\"]?(?:\s|$)")
+          for line in sys.stdin:
+              if "clang" not in line or ".o" not in line:
+                  continue
+              m = pat.search(line)
+              if m:
+                  p = m.group(1)
+                  if p not in seen:
+                      seen.add(p)
+                      objs.append(p)
+          for p in reversed(objs):
+              print(p)
+          ' > /tmp/evo_objs.txt
+                  OBJ_COUNT=$(wc -l < /tmp/evo_objs.txt 2>/dev/null || echo 0)
+                  if [ "$OBJ_COUNT" -ge 1000 ]; then
+                    NINJA_FLAGS="$FLAG_TRY"
+                    break
+                  fi
+                done
+              fi
+              set -e
             fi
 
             if [ "$OBJ_COUNT" -ge 1000 ]; then
-              echo ">>> [SNIPER MODE] Found $OBJ_COUNT C/C++ object files! Compiling back-half directly via Ninja..."
+              echo ">>> [SNIPER MODE] Locked onto $OBJ_COUNT C/C++ object files! Compiling back-half first via Ninja..."
               mkdir -p out/soong/.temp
               export TMPDIR="$PWD/out/soong/.temp"
-              split -C 1200K -d -a 3 /tmp/evo_objs.txt /tmp/evo_chunk_
+              split -C 1000K -d -a 3 /tmp/evo_objs.txt /tmp/evo_chunk_
               CHUNKS=(/tmp/evo_chunk_*)
               TOTAL_CHUNKS=${#CHUNKS[@]}
               IDX=0
@@ -449,7 +517,7 @@ jobs:
                 CNT=$(wc -l < "$chunk")
                 echo ">>> [SNIPER MODE] Chunk $IDX/$TOTAL_CHUNKS ($CNT C/C++ objects)..."
                 set +e
-                xargs -d '\n' -r -s 1500000 -a "$chunk" "$NINJA_BIN" $NINJA_FLAGS -f "$COMBINED_NINJA" -k 0 -j"$JOBS"
+                xargs -d '\n' -r -s 1100000 -a "$chunk" "$NINJA_BIN" $NINJA_FLAGS -f "$COMBINED_NINJA" -k 0 -j"$JOBS"
                 CHUNK_RC=$?
                 set -e
                 CUR_CACHE=$(du -sh ~/evox/.ccache 2>/dev/null | awk '{print $1}')
@@ -470,7 +538,17 @@ jobs:
                 exit 143
               fi
 
-              echo ">>> [SNIPER MODE] Step 4/4: Starting full '$BUILD_TARGET' build with remaining time..."
+              # Early-Handoff Gate (~50% job mark): if <165m remain, skip doomed Step 4 & hand off to Pass 2 right now
+              ELAPSED_COMPILE_MINS=$(( ( $(date +%s) - START_TS ) / 60 ))
+              REMAINING_COMPILE_MINS=$(( COMPILE_MINS - ELAPSED_COMPILE_MINS ))
+              echo ">>> [SNIPER MODE] C/C++ & bootimage cache complete! Elapsed=${ELAPSED_COMPILE_MINS}m | Remaining=${REMAINING_COMPILE_MINS}m"
+              if [ "$REMAINING_COMPILE_MINS" -lt 165 ]; then
+                echo ">>> [SNIPER MODE] <165m remaining — skipping doomed Step 4 to save cache & launch Pass 2 immediately!"
+                touch /tmp/sniper_early_handoff
+                exit 0
+              fi
+
+              echo ">>> [SNIPER MODE] Step 4/4: >=165m remaining! Going for full '$BUILD_TARGET' finish in Pass 1..."
               ./build/soong/soong_ui.bash --make-mode -j"$JOBS" "$BUILD_TARGET"
               touch /tmp/build_complete
             else
@@ -487,7 +565,7 @@ jobs:
           chmod +x /tmp/run_compile.sh
 
           echo ">>> Starting compile (target=${BUILD_TARGET}, mode=$([ "$USE_SNIPER" = "1" ] && echo sniper || echo normal), cutoff=${COMPILE_MINS}m)..."
-          USE_SNIPER="$USE_SNIPER" BUILD_TARGET="$BUILD_TARGET" START_TS="$START_TS" MIN_CUTOFF_SEC="$MIN_CUTOFF_SEC" \
+          USE_SNIPER="$USE_SNIPER" BUILD_TARGET="$BUILD_TARGET" COMPILE_MINS="$COMPILE_MINS" START_TS="$START_TS" MIN_CUTOFF_SEC="$MIN_CUTOFF_SEC" \
             timeout --signal=SIGTERM --kill-after=2m "${COMPILE_MINS}m" bash /tmp/run_compile.sh > /tmp/build.log 2>&1 &
           BUILD_PID=$!
 
@@ -526,6 +604,9 @@ jobs:
           if [ $BUILD_STATUS -eq 0 ] && [ -f /tmp/build_complete ]; then
             echo "build_done=true" >> "$GITHUB_OUTPUT"
             echo ">>> BUILD COMPLETED SUCCESSFULLY!"
+          elif [ $BUILD_STATUS -eq 0 ] && [ -f /tmp/sniper_early_handoff ]; then
+            echo "build_done=false" >> "$GITHUB_OUTPUT"
+            echo ">>> Sniper early handoff triggered cleanly. Saving warm cache & starting Pass 2..."
           elif [ $BUILD_STATUS -eq 124 ] || { { [ $BUILD_STATUS -eq 130 ] || [ $BUILD_STATUS -eq 137 ] || [ $BUILD_STATUS -eq 143 ]; } && [ $ELAPSED -ge $MIN_CUTOFF_SEC ]; }; then
             echo "build_done=false" >> "$GITHUB_OUTPUT"
             echo ">>> Safe ${COMPILE_MINS}m cutoff reached. Saving ccache for next pass..."
@@ -554,6 +635,15 @@ jobs:
           sudo swapoff /swapfile2 2>/dev/null || true
           sudo rm -f /swapfile2
 
+          # Free intermediates if physical root disk is tight (<12GB) before packing release
+          ROOT_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
+          if [ "${ROOT_FREE_MB:-0}" -lt 12000 ]; then
+            echo ">>> Physical disk low (${ROOT_FREE_MB}MB); trimming out/soong/.intermediates before packaging..."
+            rm -rf ~/evox/out/soong/.intermediates
+            sync
+            sudo fstrim -v ~/evox 2>/dev/null || true
+          fi
+
           OUT_DIR="/home/runner/evox/out/target/product/lemonades"
           mkdir -p /tmp/rom_release
 
@@ -569,11 +659,12 @@ jobs:
             fi
 
             IMG_LIST=()
-            for p in system.img system_ext.img product.img vendor.img odm.img; do
+            for p in system.img system_ext.img product.img vendor.img odm.img system_dlkm.img vendor_dlkm.img odm_dlkm.img; do
               [ -f "$OUT_DIR/$p" ] && IMG_LIST+=("$p")
             done
             echo ">>> Packing fastboot logical images: ${IMG_LIST[*]}"
-            (cd "$OUT_DIR" && sha256sum "${IMG_LIST[@]}" boot.img 2>/dev/null || true) >> /tmp/rom_release/SHA256SUMS.txt
+            (cd "$OUT_DIR" && sha256sum "${IMG_LIST[@]}" 2>/dev/null || true) >> /tmp/rom_release/SHA256SUMS.txt
+            (cd /tmp/rom_release && sha256sum *.img 2>/dev/null || true) >> /tmp/rom_release/SHA256SUMS.txt
 
             ARCHIVE_BASE="EvolutionX-A17-lemonades-fastboot-images-${{ github.run_number }}.tar.zst"
             tar --use-compress-program="zstd -T0 -1" -cf - -C "$OUT_DIR" "${IMG_LIST[@]}" | split -b 1800M - "/tmp/rom_release/${ARCHIVE_BASE}.part"
@@ -581,7 +672,7 @@ jobs:
               mv "/tmp/rom_release/${ARCHIVE_BASE}.partaa" "/tmp/rom_release/${ARCHIVE_BASE}"
             fi
 
-            RELEASE_NOTES="Fastboot build (m droid). Extract logical images (if split: cat *.part* | tar --zstd -xf -). 1) In bootloader: flash boot, dtbo, vbmeta, vbmeta_system, recovery. 2) Run 'fastboot reboot fastboot' (fastbootd). 3) Optional if partition resize errors occur: 'fastboot wipe-super super_empty.img'. 4) Flash system, system_ext, product, vendor, odm images. 5) Format data for clean flash."
+            RELEASE_NOTES="Fastboot build (m droid). Extract logical images (if split: cat *.part* | tar --zstd -xf -). 1) In bootloader: flash boot, dtbo, vbmeta, vbmeta_system, recovery (and vendor_boot if present). 2) Run 'fastboot reboot fastboot' (fastbootd). 3) Optional if partition resize errors occur: 'fastboot wipe-super super_empty.img'. 4) Flash all extracted logical .img files (system, system_ext, product, vendor, odm, and any *_dlkm). 5) Format data for clean flash."
           else
             ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "EvolutionX-*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
             if [ -z "$ROM_ZIPS" ]; then
@@ -625,12 +716,13 @@ jobs:
           done
           exit 1
 
-      - name: Save CCache to GitHub Release (Atomic Update - Time-Guarded After ROM Upload)
+      - name: Save CCache to GitHub Release (Atomic Update + Smart Skip + Time Guard)
         if: (success() || failure()) && steps.check.outputs.skip != 'true' && steps.compile.outputs.compile_started == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BUILD_DONE: ${{ steps.compile.outputs.build_done }}
           CCACHE_BEFORE: ${{ steps.compile.outputs.ccache_before }}
+          CACHE_RESTORED: ${{ steps.sync.outputs.cache_restored }}
           ROM_UPLOAD_OUTCOME: ${{ steps.rom_upload.outcome }}
           JOB_START_TS: ${{ steps.check.outputs.job_start_ts }}
         run: |
@@ -638,10 +730,10 @@ jobs:
           sudo swapoff /swapfile2 2>/dev/null || true
           sudo rm -rf /swapfile2 /tmp/rom_release
 
-          # If ROM is already safely uploaded and <12m left before 360m hard limit, exit green immediately
+          # If ROM is already safely uploaded and <15m left before 360m hard limit, exit green immediately
           ELAPSED_MINS=$(( ($(date +%s) - ${JOB_START_TS:-$(date +%s)}) / 60 ))
           REMAINING_MINS=$(( 360 - ELAPSED_MINS ))
-          if [ "$BUILD_DONE" = "true" ] && [ "$ROM_UPLOAD_OUTCOME" = "success" ] && [ "$REMAINING_MINS" -lt 12 ]; then
+          if [ "$BUILD_DONE" = "true" ] && [ "$ROM_UPLOAD_OUTCOME" = "success" ] && [ "$REMAINING_MINS" -lt 15 ]; then
             echo ">>> ROM already uploaded and only ${REMAINING_MINS}m left. Skipping ccache re-upload to finish cleanly!"
             exit 0
           fi
@@ -651,21 +743,30 @@ jobs:
             exit 0
           fi
 
-          find ~/evox -mindepth 1 -maxdepth 1 ! -name '.ccache' -exec rm -rf {} +
-          sync
-          sudo fstrim -v ~/evox 2>/dev/null || true
-          df -h / ~/evox
-
           CCACHE_MB=$(du -sm ~/evox/.ccache | awk '{print $1}')
           CCACHE_BEFORE="${CCACHE_BEFORE:-0}"
+          NEW_CACHE_FILES=999
+          if [ -f /tmp/compile_start_marker ]; then
+            NEW_CACHE_FILES=$(find ~/evox/.ccache -type f -newer /tmp/compile_start_marker 2>/dev/null | wc -l || echo 999)
+          fi
+
           if [ "$CCACHE_MB" -lt 100 ]; then
             echo ">>> CCache only ${CCACHE_MB}MB; skipping upload to protect existing cache."
+            exit 0
+          fi
+          if [ "$CACHE_RESTORED" = "true" ] && [ "$CCACHE_MB" -le $((CCACHE_BEFORE + 30)) ] && [ "$NEW_CACHE_FILES" -lt 50 ]; then
+            echo ">>> Cache already warm (${CCACHE_BEFORE}MB -> ${CCACHE_MB}MB, ${NEW_CACHE_FILES} new files). Skipping redundant upload to start next pass faster!"
             exit 0
           fi
           if [ -z "$BUILD_DONE" ] && [ "$CCACHE_MB" -le $((CCACHE_BEFORE + 50)) ]; then
             echo ">>> Build failed before adding significant cache (${CCACHE_BEFORE}MB -> ${CCACHE_MB}MB); skipping re-upload."
             exit 0
           fi
+
+          find ~/evox -mindepth 1 -maxdepth 1 ! -name '.ccache' -exec rm -rf {} +
+          sync
+          sudo fstrim -v ~/evox 2>/dev/null || true
+          df -h / ~/evox
 
           mkdir -p /tmp/ccache_out
           tar --use-compress-program="zstd -T0 -1" -cf - -C ~/evox .ccache | split -b 1800M - /tmp/ccache_out/ccache.tar.zst.
