@@ -19,6 +19,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh workflow run YOUR_WORKFLOW_FILENAME.yml \
+          gh workflow run build-2step.yml \
             --repo ${{ github.repository }} \
             --ref main
