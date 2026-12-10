@@ -58,22 +58,27 @@ jobs:
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
-          # 15-second instant VM silicon & CPU speed probe
+          # 15-second instant VM silicon & CPU speed probe (wall-clock SHA-512, immune to SHA-NI skew)
           CPU_MODEL=$(lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}')
           CORES=$(nproc)
-          STEAL=$(vmstat 1 2 | awk 'END{print $17}')
-          SCORE=$(openssl speed -multi "$CORES" -seconds 4 sha256 2>/dev/null | awk '/^evp /{print int($NF)}' || echo 0)
-          echo ">>> [VM PROBE] Pass ${{ matrix.pass }} | CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL:-0}% | SHA256-16k: ${SCORE} kB/s"
-          if [ "${SCORE:-0}" -ge 2500000 ]; then
-            echo ">>> [VM GRADE] [S-TIER] Fast silicon — KEEP THIS RUNNER!"
-          elif [ "${SCORE:-0}" -ge 1500000 ]; then
-            echo ">>> [VM GRADE] [A-TIER] Healthy runner."
-          else
+          STEAL=$(vmstat 1 2 | awk 'NR==2{for(i=1;i<=NF;i++) if($i=="st") c=i} END{print (c?$c:0)}')
+          SCORE=$(openssl speed -elapsed -multi "$CORES" -seconds 2 sha512 2>/dev/null \
+            | awk '/^[[:space:]]*(sha512|evp)[[:space:]]/{gsub(/[^0-9.]/, "", $NF); print int($NF); exit}')
+          SCORE=${SCORE:-0}
+          STEAL=${STEAL:-0}
+          echo ">>> [VM PROBE] Pass ${{ matrix.pass }} | CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL}% | SHA512-16k: ${SCORE} kB/s"
+          if [ "$STEAL" -ge 10 ] || { [ "$SCORE" -gt 0 ] && [ "$SCORE" -lt 1300000 ]; }; then
             echo ">>> [VM GRADE] [DUD-WARNING] Slower/throttled VM detected!"
             if [ "$AUTO_ABORT_DUD" = "true" ]; then
               echo ">>> auto_abort_dud=true: Aborting slow VM immediately."
               exit 1
             fi
+          elif [ "$SCORE" -ge 2200000 ]; then
+            echo ">>> [VM GRADE] [S-TIER] Fast silicon — KEEP THIS RUNNER!"
+          elif [ "$SCORE" -gt 0 ]; then
+            echo ">>> [VM GRADE] [A-TIER] Healthy runner."
+          else
+            echo ">>> [VM GRADE] [UNKNOWN] Probe returned 0 — continuing normally."
           fi
 
       - name: Checkout Builder Repo
@@ -333,9 +338,9 @@ jobs:
           export WITHOUT_CHECK_API=true
           export SKIP_BOOT_JARS_CHECK=true
 
-          # Strictly verify exact SOONG_PARTIAL_COMPILE tokens in tree so soong_build can never panic
+          # Strictly verify exact SOONG_PARTIAL_COMPILE tokens across config.go & partial_compile*.go
           eval "$(python3 - <<'PY'
-          import glob, os, pathlib
+          import glob, os, pathlib, re
 
           use_d8 = os.environ.get("USE_D8", "true").lower() == "true"
           if not use_d8:
@@ -348,9 +353,10 @@ jobs:
           has_use_pc = False
           for f in go_files:
               txt = pathlib.Path(f).read_text(errors="ignore")
+              if "SOONG_PARTIAL_COMPILE" in txt or "partialCompile" in txt or "PartialCompile" in txt:
+                  combined += "\n" + txt
               if "SOONG_PARTIAL_COMPILE" in txt:
                   has_pc = True
-                  combined += "\n" + txt
               if "SOONG_USE_PARTIAL_COMPILE" in txt:
                   has_use_pc = True
 
@@ -360,12 +366,12 @@ jobs:
 
           verified = []
           for tok in ("use_d8", "disable_stub_validation", "disable_api_lint"):
-              if f'"{tok}"' in combined:
+              if re.search(rf'case\s+[^\n]*"{tok}"|"{tok}"\s*:', combined):
                   verified.append(tok)
 
           if verified:
               val = ",".join(verified)
-          elif 'case "true":' in combined or '== "true"' in combined:
+          elif re.search(r'case\s+[^\n]*"true"|==\s*"true"', combined):
               val = "true"
           else:
               print('echo ">>> No matching SOONG_PARTIAL_COMPILE tokens verified; skipping safely."')
@@ -704,7 +710,7 @@ jobs:
           RELEASE_TAG="evox-a17-gms-${{ github.run_number }}"
           for i in 1 2 3; do
             gh release delete "$RELEASE_TAG" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
-            sleep 5
+            sleep 10
             if gh release create "$RELEASE_TAG" /tmp/rom_release/* \
               -R "${{ github.repository }}" \
               --title "Evolution X Android 17 GMS - OnePlus 9R (Build #${{ github.run_number }} - ${OUTPUT_MODE})" \
@@ -716,7 +722,7 @@ jobs:
           done
           exit 1
 
-      - name: Save CCache to GitHub Release (Atomic Update + Smart Skip + Time Guard)
+      - name: Save CCache to GitHub Release (Atomic Update + 422-Proof Retries + Time Guard)
         if: (success() || failure()) && steps.check.outputs.skip != 'true' && steps.compile.outputs.compile_started == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -772,25 +778,30 @@ jobs:
           tar --use-compress-program="zstd -T0 -1" -cf - -C ~/evox .ccache | split -b 1800M - /tmp/ccache_out/ccache.tar.zst.
           ls -lh /tmp/ccache_out/
 
-          NEW_CACHE_TAG="ccache-store-${{ github.run_number }}-p${{ matrix.pass }}"
+          BASE_CACHE_TAG="ccache-store-${{ github.run_number }}-p${{ matrix.pass }}"
+          FINAL_CACHE_TAG=""
           UPLOAD_OK=0
           for i in 1 2 3; do
-            gh release delete "$NEW_CACHE_TAG" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+            ATTEMPT_TAG="$BASE_CACHE_TAG"
+            [ "$i" -gt 1 ] && ATTEMPT_TAG="${BASE_CACHE_TAG}-r${i}"
+            gh release delete "$ATTEMPT_TAG" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
             sleep 5
-            if gh release create "$NEW_CACHE_TAG" /tmp/ccache_out/ccache.tar.zst.* \
+            if gh release create "$ATTEMPT_TAG" /tmp/ccache_out/ccache.tar.zst.* \
               -R "${{ github.repository }}" \
               --title "CCache Store (Build #${{ github.run_number }} Pass ${{ matrix.pass }})" \
               --notes "Auto-saved compiler cache (${CCACHE_MB}MB, build_done=${BUILD_DONE})."; then
+              FINAL_CACHE_TAG="$ATTEMPT_TAG"
               UPLOAD_OK=1
               break
             fi
-            echo ">>> CCache upload attempt $i failed, retrying in 15s..."
+            echo ">>> CCache upload attempt $i failed ($ATTEMPT_TAG); cleaning partial release & retrying in 15s..."
+            gh release delete "$ATTEMPT_TAG" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
             sleep 15
           done
 
           if [ "$UPLOAD_OK" -eq 1 ]; then
-            echo ">>> New cache safely uploaded as $NEW_CACHE_TAG. Pruning older cache releases..."
-            OLD_TAGS=$(gh api "repos/${{ github.repository }}/releases?per_page=100" | python3 -c 'import json,sys; keep=sys.argv[1]; print("\n".join(r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and r["tag_name"]!=keep))' "$NEW_CACHE_TAG" || true)
+            echo ">>> New cache safely uploaded as $FINAL_CACHE_TAG. Pruning older cache releases..."
+            OLD_TAGS=$(gh api "repos/${{ github.repository }}/releases?per_page=100" | python3 -c 'import json,sys; keep=sys.argv[1]; print("\n".join(r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and r["tag_name"]!=keep))' "$FINAL_CACHE_TAG" || true)
             for t in $OLD_TAGS; do
               echo ">>> Deleting old cache release: $t"
               gh release delete "$t" -R "${{ github.repository }}" --yes --cleanup-tag || true
@@ -803,5 +814,5 @@ jobs:
             exit 0
           fi
 
-          echo ">>> ERROR: Failed to upload $NEW_CACHE_TAG after 3 attempts (previous cache remains intact)."
+          echo ">>> ERROR: Failed to upload $BASE_CACHE_TAG after 3 attempts (previous cache remains intact)."
           exit 1
