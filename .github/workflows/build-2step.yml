@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       pass1_mode:
-        description: "Pass 1 mode: sniper (C/C++ reverse cache fill + early handoff) or normal"
+        description: "Pass 1 mode: normal (recommended when cache >=15GB) or sniper (cold cache reverse fill)"
         type: choice
-        default: sniper
+        default: normal
         options:
-          - sniper
           - normal
+          - sniper
       output_mode:
         description: "Output type: fastboot (m droid - saves 15-25m, flash via fastboot) or ota_zip (m evolution)"
         type: choice
@@ -21,10 +21,10 @@ on:
         description: "Use D8 instead of R8 via SOONG_PARTIAL_COMPILE (saves 25-45m)"
         type: boolean
         default: true
-      auto_abort_dud:
-        description: "Auto-fail job in first 20s if VM scores as a dud (keep false for unattended overnight)"
+      auto_reroll_slow_vm:
+        description: "Auto-skip slow VMs (<1.85M kB/s) in 20s to roll faster silicon on next pass (never skips final pass)"
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -37,14 +37,16 @@ jobs:
       max-parallel: 1
       fail-fast: true
       matrix:
-        pass: [1, 2, 3]
+        pass: [1, 2, 3, 4, 5, 6]
 
     steps:
       - name: Check If ROM Already Built, Record Start Time & 15s VM Speed Probe
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          AUTO_ABORT_DUD: ${{ inputs.auto_abort_dud || false }}
+          AUTO_REROLL: ${{ inputs.auto_reroll_slow_vm != false && 'true' || 'false' }}
+          CUR_PASS: ${{ matrix.pass }}
+          MAX_PASS: 6
         run: |
           echo "job_start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
           HTTP_CODE=$(curl -s --retry 3 --retry-delay 5 -o /dev/null -w "%{http_code}" \
@@ -52,11 +54,10 @@ jobs:
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${{ github.repository }}/releases/tags/evox-a17-gms-${{ github.run_number }}")
           if [ "$HTTP_CODE" = "200" ]; then
-            echo ">>> ROM already released in an earlier pass! Skipping Pass ${{ matrix.pass }}."
+            echo ">>> ROM already released in an earlier pass! Skipping Pass ${CUR_PASS}."
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "skip=false" >> "$GITHUB_OUTPUT"
 
           # 15-second instant VM silicon & CPU speed probe (wall-clock SHA-512, immune to SHA-NI skew)
           CPU_MODEL=$(lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}')
@@ -66,20 +67,24 @@ jobs:
             | awk '/^[[:space:]]*(sha512|evp)[[:space:]]/{gsub(/[^0-9.]/, "", $NF); print int($NF); exit}')
           SCORE=${SCORE:-0}
           STEAL=${STEAL:-0}
-          echo ">>> [VM PROBE] Pass ${{ matrix.pass }} | CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL}% | SHA512-16k: ${SCORE} kB/s"
+          echo ">>> [VM PROBE] Pass ${CUR_PASS}/${MAX_PASS} | CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL}% | SHA512-16k: ${SCORE} kB/s"
+
           if [ "$STEAL" -ge 10 ] || { [ "$SCORE" -gt 0 ] && [ "$SCORE" -lt 1850000 ]; }; then
             echo ">>> [VM GRADE] [DUD-WARNING] Slower/throttled VM detected (<1.85M kB/s)!"
-            if [ "$AUTO_ABORT_DUD" = "true" ]; then
-              echo ">>> auto_abort_dud=true: Aborting slow VM immediately."
-              exit 1
+            if [ "$AUTO_REROLL" = "true" ] && [ "$CUR_PASS" -lt "$MAX_PASS" ]; then
+              echo ">>> [VM AUTO-REROLL] Exiting green in 20s to roll a faster VM on Pass $((CUR_PASS + 1))..."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
             fi
+            echo ">>> Final pass or auto-reroll disabled — continuing on this VM."
           elif [ "$SCORE" -ge 2200000 ]; then
             echo ">>> [VM GRADE] [S-TIER] Fast silicon — KEEP THIS RUNNER!"
           elif [ "$SCORE" -gt 0 ]; then
-            echo ">>> [VM GRADE] [A-TIER] Healthy runner."
+            echo ">>> [VM GRADE] [A-TIER] Healthy fast runner — KEEP!"
           else
             echo ">>> [VM GRADE] [UNKNOWN] Probe returned 0 — continuing normally."
           fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
 
       - name: Checkout Builder Repo
         if: steps.check.outputs.skip != 'true'
@@ -110,7 +115,7 @@ jobs:
             squashfs-tools xsltproc zip zlib1g-dev python3-mako zstd ca-certificates
           gh --version
 
-          # 36GB zstd ZRAM (holds peak ~32Gi soong_build heap in fast compressed RAM instead of SSD swap)
+          # 36GB zstd ZRAM (best compression ratio under 26Gi+ soong_build pressure so hot RAM stays free)
           if ! sudo modprobe zram 2>/dev/null; then
             sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
             sudo modprobe zram
@@ -131,12 +136,12 @@ jobs:
             vm.dirty_expire_centisecs=6000 \
             2>/dev/null || sudo sysctl -w vm.swappiness=100 vm.page-cluster=0
 
-          # 250GB sparse Btrfs loopback (keeps compress-force=zstd:1 so out/ never runs out of physical disk)
+          # 250GB sparse Btrfs loopback (compress=zstd:1 avoids double-compressing .ccache/.apk/.jar while compressing source & out/)
           sudo truncate -s 250G /btrfs_build.img
           sudo mkfs.btrfs -q /btrfs_build.img
           mkdir -p ~/evox
-          sudo mount -o loop,compress-force=zstd:1,noatime,nodiratime,commit=120,ssd,space_cache=v2,discard=async /btrfs_build.img ~/evox \
-            || sudo mount -o loop,compress-force=zstd:1,noatime,discard=async /btrfs_build.img ~/evox
+          sudo mount -o loop,compress=zstd:1,noatime,nodiratime,commit=120,ssd,space_cache=v2,discard=async /btrfs_build.img ~/evox \
+            || sudo mount -o loop,compress=zstd:1,noatime,discard=async /btrfs_build.img ~/evox
           sudo chown -R $USER:$USER ~/evox
 
           mkdir -p ~/bin ~/evox/.ccache
@@ -194,8 +199,8 @@ jobs:
           CCACHE_DL_PID=$!
 
           cd ~/evox
-          # Exclude macOS (darwin) host prebuilts to cut sync time, disk usage, and soong_build parsing
-          eatmydata repo init -u https://github.com/Evolution-X/manifest -b cnb -g default,-darwin --git-lfs --depth=1
+          # Exclude macOS (darwin) & mips prebuilts to cut sync time, disk usage, and soong_build parsing
+          eatmydata repo init -u https://github.com/Evolution-X/manifest -b cnb -g default,-darwin,-mips --git-lfs --depth=1
           mkdir -p .repo/local_manifests
           cp "$GITHUB_WORKSPACE/lemonades.xml" .repo/local_manifests/lemonades.xml
 
@@ -233,11 +238,11 @@ jobs:
           ccache -d ~/evox/.ccache -s || true
           df -h / ~/evox
 
-      - name: Configure Target & Compile (D8 + Locales + Early Handoff Sniper + Fastboot)
+      - name: Configure Target & Compile (D8 + LTO-O0 Link + Verify Dexpreopt + Fastboot)
         id: compile
         if: steps.check.outputs.skip != 'true'
         env:
-          PASS1_MODE: ${{ inputs.pass1_mode || 'sniper' }}
+          PASS1_MODE: ${{ inputs.pass1_mode || 'normal' }}
           OUTPUT_MODE: ${{ inputs.output_mode || 'fastboot' }}
           USE_D8: ${{ inputs.use_d8 != false && 'true' || 'false' }}
           JOB_START_TS: ${{ steps.check.outputs.job_start_ts }}
@@ -245,15 +250,17 @@ jobs:
           set -e
           cd ~/evox
 
-          # Device base flags
+          # Device base flags (full GMS preserved)
           sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
 
-          # Append proven dexpreopt trim & Java/ART debug strip
+          # Append proven dexpreopt trim (verify filter skips heavy AOT dex2oat on CI; phone auto-optimizes on charge)
           cat <<'MK' >> device/oneplus/lemonades/lineage_lemonades.mk
 
           # --- CI Speed & Resource Optimizations ---
           DONT_DEXPREOPT_PREBUILTS := true
           WITH_DEXPREOPT_BOOT_IMG_AND_SYSTEM_SERVER_ONLY := true
+          PRODUCT_SYSTEM_SERVER_COMPILER_FILTER := verify
+          PRODUCT_DEX_PREOPT_DEFAULT_COMPILER_FILTER := verify
           PRODUCT_MINIMIZE_JAVA_DEBUG_INFO := true
           PRODUCT_ART_TARGET_INCLUDE_DEBUG_BUILD := false
           CUSTOM_LOCALES :=
@@ -298,7 +305,7 @@ jobs:
           # Strip non-existent face-service.oneplus
           grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
 
-          # Patch soong_build invocationEnv: GOMEMLIMIT=36GiB & GOGC=70 matches 36G ZRAM without GC thrashing
+          # Patch soong_build invocationEnv: GOMEMLIMIT=32GiB & GOGC=100 cuts GC ZRAM sweeps ~30% safely inside 36G ZRAM
           python3 - <<'PY'
           import pathlib
 
@@ -317,16 +324,36 @@ jobs:
                           "invocationEnv := map[string]string{}",
                       ):
                           indent = line[:len(line) - len(line.lstrip())]
-                          out.append(f'{indent}invocationEnv["GOMEMLIMIT"] = "36GiB"\n')
-                          out.append(f'{indent}invocationEnv["GOGC"] = "70"\n')
+                          out.append(f'{indent}invocationEnv["GOMEMLIMIT"] = "32GiB"\n')
+                          out.append(f'{indent}invocationEnv["GOGC"] = "100"\n')
                           patched = True
                   if patched:
                       soong_go.write_text("".join(out))
-          print(">>> Soong GOMEMLIMIT=36GiB / GOGC=70 patch applied:", patched)
+          print(">>> Soong GOMEMLIMIT=32GiB / GOGC=100 patch applied:", patched)
           PY
 
-          export GOMEMLIMIT=36GiB
-          export GOGC=70
+          # Patch cc/lto.go: force linker-only -Wl,--lto-O0 (identical to AOSP eng builds; 100% ccache-safe, saves 15-30m of uncached ld.lld)
+          python3 - <<'PY'
+          import pathlib, re
+
+          lto_go = pathlib.Path("build/soong/cc/lto.go")
+          patched = False
+          if lto_go.exists():
+              text = lto_go.read_text(errors="ignore")
+              new_text, n = re.subn(
+                  r'([ \t]*)if\s+[^\n]*ctx\.Config\(\)\.Eng\(\)[^\n]*\{(\s*\n[ \t]*ltoLdFlags\s*=\s*append\(ltoLdFlags,\s*"-Wl,--lto-O0"\))',
+                  r'\1if true { // CI fast-link: --lto-O0 (linker-only, 100% ccache-safe)\2',
+                  text,
+                  count=1,
+              )
+              if n:
+                  lto_go.write_text(new_text)
+                  patched = True
+          print(">>> Soong linker-only ThinLTO fast-link (-Wl,--lto-O0) patch applied:", patched)
+          PY
+
+          export GOMEMLIMIT=32GiB
+          export GOGC=100
 
           # Proven safe AOSP flags (never set WITHOUT_CHECK_API=true on A15+ text-stub trees)
           export DONT_DEXPREOPT_PREBUILTS=true
@@ -361,7 +388,7 @@ jobs:
               raise SystemExit(0)
 
           verified = []
-          for tok in ("use_d8", "disable_stub_validation", "disable_api_lint"):
+          for tok in ("use_d8", "disable_stub_validation", "disable_api_lint", "skip_api_checks"):
               if re.search(rf'case\s+[^\n]*"{tok}"|"{tok}"\s*:', combined):
                   verified.append(tok)
 
@@ -392,7 +419,7 @@ jobs:
           sudo mkswap /swapfile2
           sudo swapon -p 10 /swapfile2
 
-          # Configure CCache inside Btrfs workspace (28G cap prevents eviction thrashing; zero stats for clean per-pass hit rate)
+          # Configure CCache: 28G cap prevents eviction thrashing, sloppiness caches generated .pb.h/.aidl.h headers (cronet/perfetto), -z resets per-pass stats only
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_DIR="$HOME/evox/.ccache"
@@ -400,6 +427,7 @@ jobs:
           ccache -o compression=true || true
           ccache -o compression_level=3 || true
           ccache -o inode_cache=true || true
+          ccache -o sloppiness=include_file_mtime,include_file_ctime,time_macros || true
           ccache -z || true
           export JAVA_TOOL_OPTIONS="-Xmx4g"
 
@@ -410,10 +438,13 @@ jobs:
             BUILD_TARGET="evolution"
           fi
 
-          # Dynamic cutoff reserves: 20m on Pass 1 (larger cache save), 16m on Pass 2/3 (ROM upload first, cache if time allows)
-          if [ "${{ matrix.pass }}" = "1" ]; then
+          CCACHE_BEFORE=$(du -sm ~/evox/.ccache 2>/dev/null | awk '{print $1}')
+          CCACHE_BEFORE="${CCACHE_BEFORE:-0}"
+
+          # Dynamic cutoff reserves: 20m if Sniper cache-fill pass, 16m on normal ROM build passes
+          if [ "$PASS1_MODE" = "sniper" ] && [ "${{ matrix.pass }}" = "1" ]; then
             POST_RESERVE_MINS=20
-            USE_SNIPER=$([ "$PASS1_MODE" = "sniper" ] && echo "1" || echo "0")
+            USE_SNIPER="1"
           else
             POST_RESERVE_MINS=16
             USE_SNIPER="0"
@@ -426,10 +457,9 @@ jobs:
             COMPILE_MINS=240
           fi
           MIN_CUTOFF_SEC=$(( (COMPILE_MINS - 3) * 60 ))
-          echo ">>> Dynamic Timer: Pass=${{ matrix.pass }} | Setup=${ELAPSED_SETUP_MINS}m | Reserve=${POST_RESERVE_MINS}m | Compile=${COMPILE_MINS}m | Target=${BUILD_TARGET} | Sniper=${USE_SNIPER}"
+          echo ">>> Dynamic Timer: Pass=${{ matrix.pass }} | Setup=${ELAPSED_SETUP_MINS}m | Reserve=${POST_RESERVE_MINS}m | Compile=${COMPILE_MINS}m | Target=${BUILD_TARGET} | Sniper=${USE_SNIPER} | CacheBefore=${CCACHE_BEFORE}MB"
 
-          CCACHE_BEFORE=$(du -sm ~/evox/.ccache 2>/dev/null | awk '{print $1}')
-          echo "ccache_before=${CCACHE_BEFORE:-0}" >> "$GITHUB_OUTPUT"
+          echo "ccache_before=${CCACHE_BEFORE}" >> "$GITHUB_OUTPUT"
           echo "compile_started=true" >> "$GITHUB_OUTPUT"
           echo "build_target=${BUILD_TARGET}" >> "$GITHUB_OUTPUT"
           rm -f /tmp/soong_done /tmp/build_complete /tmp/sniper_early_handoff /tmp/evo_objs.txt /tmp/evo_chunk_* /tmp/ninja_inputs.err
@@ -541,12 +571,12 @@ jobs:
                 exit 143
               fi
 
-              # Early-Handoff Gate (~50% job mark): if <165m remain, skip doomed Step 4 & hand off to Pass 2 right now
+              # Early-Handoff Gate (~50% job mark): if <165m remain, skip doomed Step 4 & hand off to next pass right now
               ELAPSED_COMPILE_MINS=$(( ( $(date +%s) - START_TS ) / 60 ))
               REMAINING_COMPILE_MINS=$(( COMPILE_MINS - ELAPSED_COMPILE_MINS ))
               echo ">>> [SNIPER MODE] C/C++ & bootimage cache complete! Elapsed=${ELAPSED_COMPILE_MINS}m | Remaining=${REMAINING_COMPILE_MINS}m"
               if [ "$REMAINING_COMPILE_MINS" -lt 165 ]; then
-                echo ">>> [SNIPER MODE] <165m remaining — skipping doomed Step 4 to save cache & launch Pass 2 immediately!"
+                echo ">>> [SNIPER MODE] <165m remaining — skipping doomed Step 4 to save cache & launch next pass immediately!"
                 touch /tmp/sniper_early_handoff
                 exit 0
               fi
@@ -609,7 +639,7 @@ jobs:
             echo ">>> BUILD COMPLETED SUCCESSFULLY!"
           elif [ $BUILD_STATUS -eq 0 ] && [ -f /tmp/sniper_early_handoff ]; then
             echo "build_done=false" >> "$GITHUB_OUTPUT"
-            echo ">>> Sniper early handoff triggered cleanly. Saving warm cache & starting Pass 2..."
+            echo ">>> Sniper early handoff triggered cleanly. Saving warm cache & starting next pass..."
           elif [ $BUILD_STATUS -eq 124 ] || { { [ $BUILD_STATUS -eq 130 ] || [ $BUILD_STATUS -eq 137 ] || [ $BUILD_STATUS -eq 143 ]; } && [ $ELAPSED -ge $MIN_CUTOFF_SEC ]; }; then
             echo "build_done=false" >> "$GITHUB_OUTPUT"
             echo ">>> Safe ${COMPILE_MINS}m cutoff reached. Saving ccache for next pass..."
