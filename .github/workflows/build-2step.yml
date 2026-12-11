@@ -164,7 +164,7 @@ jobs:
           set -eo pipefail
 
           # Download ccache + any same-run soong-graph archive in background while repo syncs into Btrfs
-          rm -f /tmp/cache_from_repo /tmp/soong_graph.tar.zst
+          rm -f /tmp/cache_from_repo /tmp/soong_graph.tar.zst /tmp/soong-graph.tar.zst
           (
             set -eo pipefail
             LATEST_CACHE_TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=100" | python3 -c 'import json,sys; rels=[r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; print(rels[0] if rels else "")')
@@ -200,7 +200,7 @@ jobs:
             # Check for cached Ninja graph from an earlier pass of this exact workflow run
             GRAPH_TAG="soong-graph-${{ github.run_number }}"
             if gh release download "$GRAPH_TAG" -R "${{ github.repository }}" -p "soong-graph.tar.zst" -D /tmp 2>/dev/null || true; then
-              if [ -f /tmp/soong-graph.tar.zst ]; then
+              if [ -s /tmp/soong-graph.tar.zst ]; then
                 mv /tmp/soong-graph.tar.zst /tmp/soong_graph.tar.zst
                 echo ">>> [BG-GRAPH] Downloaded same-run Ninja graph ($GRAPH_TAG) — Pass can skip soong_build!"
               fi
@@ -240,7 +240,7 @@ jobs:
             rm -rf /tmp/ccache_dl
             echo ">>> CCache restore complete!"
           fi
-          if [ -f /tmp/soong_graph.tar.zst ]; then
+          if [ -s /tmp/soong_graph.tar.zst ]; then
             echo ">>> Extracting cached Soong/Ninja graph into ~/evox/out..."
             eatmydata tar --use-compress-program="zstd -d -T0" -xf /tmp/soong_graph.tar.zst -C ~/evox
             rm -f /tmp/soong_graph.tar.zst
@@ -348,7 +348,10 @@ jobs:
                   for line in lines:
                       out.append(line)
                       s = line.strip()
-                      if not patched and "invocationEnv" in s and (":=" in s or "make(map[string]string" in s or "map[string]string{" in s):
+                      if not patched and s in (
+                          "invocationEnv := make(map[string]string)",
+                          "invocationEnv := map[string]string{}",
+                      ):
                           indent = line[:len(line) - len(line.lstrip())]
                           out.append(f'{indent}invocationEnv["GOMEMLIMIT"] = "15GiB"\n')
                           out.append(f'{indent}invocationEnv["GOGC"] = "50"\n')
@@ -372,13 +375,13 @@ jobs:
               raise SystemExit(0)
 
           new_text, n1 = re.subn(
-              r'(if\s+what\s*&\s*BuildSoong\s*!=\s*0)\s*\{',
-              r'if v, _ := config.Environment().Get("SKIP_SOONG_GRAPH"); v != "1" && (\1) {',
+              r'if\s+what\s*&\s*BuildSoong\s*!=\s*0\s*\{',
+              'if v, _ := config.Environment().Get("SKIP_SOONG_GRAPH"); v != "1" && (what&BuildSoong != 0) {',
               text,
           )
           new_text, n2 = re.subn(
-              r'(if\s+what\s*&\s*BuildKati\s*!=\s*0)\s*\{',
-              r'if v, _ := config.Environment().Get("SKIP_SOONG_GRAPH"); v != "1" && (\1) {',
+              r'if\s+what\s*&\s*BuildKati\s*!=\s*0\s*\{',
+              'if v, _ := config.Environment().Get("SKIP_SOONG_GRAPH"); v != "1" && (what&BuildKati != 0) {',
               new_text,
           )
           if n1 > 0 and n2 > 0:
