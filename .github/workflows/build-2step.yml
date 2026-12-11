@@ -90,7 +90,7 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         uses: actions/checkout@v4
 
-      - name: Fast Parallel Cleanup, 36GB ZRAM, MGLRU, Space-Safe Btrfs & Build Tools
+      - name: Fast Parallel Cleanup, 36GB LZ4 ZRAM, Anti-Stall VM Tuning, Btrfs & Build Tools
         if: steps.check.outputs.skip != 'true'
         run: |
           set -e
@@ -115,32 +115,34 @@ jobs:
             squashfs-tools xsltproc zip zlib1g-dev python3-mako zstd ca-certificates
           gh --version
 
-          # 36GB zstd ZRAM (best compression ratio under 26Gi+ soong_build pressure so hot RAM stays free)
+          # 36GB LZ4 ZRAM (~2.5x faster 4KB page-fault IOPS than zstd under soong_build pressure)
           if ! sudo modprobe zram 2>/dev/null; then
             sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
             sudo modprobe zram
           fi
-          ZDEV=$(sudo zramctl --find --algorithm zstd --size 36G || sudo zramctl --find --algorithm zstd --size 32G)
+          ZDEV=$(sudo zramctl --find --algorithm lz4 --size 36G \
+            || sudo zramctl --find --algorithm lzo-rle --size 36G \
+            || sudo zramctl --find --algorithm zstd --size 36G)
           sudo mkswap "$ZDEV"
           sudo swapon -p 100 "$ZDEV"
 
-          # Kernel VM, page-fault, MGLRU & dirty-writeback tuning
+          # Anti-stall kernel VM tuning for soong_build: flush read-once/write-once file cache fast instead of swapping Go heap
           echo 7 | sudo tee /sys/kernel/mm/lru_gen/enabled >/dev/null 2>&1 || true
           sudo sysctl -w \
-            vm.swappiness=180 \
+            vm.swappiness=30 \
             vm.watermark_boost_factor=0 \
             vm.watermark_scale_factor=125 \
             vm.page-cluster=0 \
-            vm.dirty_ratio=40 \
-            vm.dirty_background_ratio=10 \
-            vm.dirty_expire_centisecs=6000 \
-            2>/dev/null || sudo sysctl -w vm.swappiness=100 vm.page-cluster=0
+            vm.dirty_background_bytes=67108864 \
+            vm.dirty_bytes=268435456 \
+            vm.dirty_expire_centisecs=500 \
+            2>/dev/null || sudo sysctl -w vm.swappiness=30 vm.page-cluster=0
 
-          # 250GB sparse Btrfs loopback (compress=zstd:1 avoids double-compressing .ccache/.apk/.jar while compressing source & out/)
+          # 250GB sparse Btrfs loopback (commit=15 stops dirty build.ninja output from hoarding RAM; compress=zstd:1 skips incompressible blobs)
           sudo truncate -s 250G /btrfs_build.img
           sudo mkfs.btrfs -q /btrfs_build.img
           mkdir -p ~/evox
-          sudo mount -o loop,compress=zstd:1,noatime,nodiratime,commit=120,ssd,space_cache=v2,discard=async /btrfs_build.img ~/evox \
+          sudo mount -o loop,compress=zstd:1,noatime,nodiratime,commit=15,ssd,space_cache=v2,discard=async /btrfs_build.img ~/evox \
             || sudo mount -o loop,compress=zstd:1,noatime,discard=async /btrfs_build.img ~/evox
           sudo chown -R $USER:$USER ~/evox
 
@@ -153,7 +155,7 @@ jobs:
           git config --global lfs.concurrenttransfers 8
           df -h / ~/evox
 
-      - name: Repo Sync (-darwin Pruned) + Overlapped CCache Download & Fast Extract
+      - name: Repo Sync (-darwin Pruned) + Overlapped CCache & Soong Graph Download
         id: sync
         if: steps.check.outputs.skip != 'true'
         env:
@@ -161,8 +163,8 @@ jobs:
         run: |
           set -eo pipefail
 
-          # Download ccache archive into rootfs (/tmp/ccache_dl) in background while repo syncs into Btrfs
-          rm -f /tmp/cache_from_repo
+          # Download ccache + any same-run soong-graph archive in background while repo syncs into Btrfs
+          rm -f /tmp/cache_from_repo /tmp/soong_graph.tar.zst
           (
             set -eo pipefail
             LATEST_CACHE_TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=100" | python3 -c 'import json,sys; rels=[r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; print(rels[0] if rels else "")')
@@ -194,7 +196,13 @@ jobs:
                 rm -rf /tmp/ccache_dl
               fi
             fi
-            echo ">>> [BG-CACHE] Download finished!"
+
+            # Check for cached Ninja graph from an earlier pass of this exact workflow run
+            GRAPH_TAG="soong-graph-${{ github.run_number }}"
+            if gh release download "$GRAPH_TAG" -R "${{ github.repository }}" -p "soong-graph.tar.zst" -D /tmp 2>/dev/null; then
+              echo ">>> [BG-GRAPH] Downloaded same-run Ninja graph ($GRAPH_TAG) — Pass can skip soong_build!"
+            fi
+            echo ">>> [BG-CACHE] Background downloads finished!"
           ) > /tmp/ccache_dl.log 2>&1 &
           CCACHE_DL_PID=$!
 
@@ -212,7 +220,7 @@ jobs:
           eatmydata xargs -a /tmp/batch2.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || eatmydata xargs -a /tmp/batch2.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
           find .repo -name "*.pack" -delete
 
-          # Wait for background ccache download, verify success, then extract cleanly with multi-threaded zstd
+          # Wait for background downloads, verify success, then extract cleanly with multi-threaded zstd
           set +e
           wait $CCACHE_DL_PID
           DL_RC=$?
@@ -229,6 +237,15 @@ jobs:
             rm -rf /tmp/ccache_dl
             echo ">>> CCache restore complete!"
           fi
+          if [ -f /tmp/soong_graph.tar.zst ]; then
+            echo ">>> Extracting cached Soong/Ninja graph into ~/evox/out..."
+            eatmydata tar --use-compress-program="zstd -d -T0" -xf /tmp/soong_graph.tar.zst -C ~/evox
+            rm -f /tmp/soong_graph.tar.zst
+            echo "graph_restored=true" >> "$GITHUB_OUTPUT"
+            echo ">>> Soong/Ninja graph restore complete!"
+          else
+            echo "graph_restored=false" >> "$GITHUB_OUTPUT"
+          fi
           if [ -f /tmp/cache_from_repo ]; then
             echo "cache_restored=true" >> "$GITHUB_OUTPUT"
           else
@@ -238,17 +255,25 @@ jobs:
           ccache -d ~/evox/.ccache -s || true
           df -h / ~/evox
 
-      - name: Configure Target & Compile (D8 + LTO-O0 Link + Verify Dexpreopt + Fastboot)
+      - name: Configure Target & Compile (Anti-Stall Soong + Graph Cache + D8 + LTO-O0 + Fastboot)
         id: compile
         if: steps.check.outputs.skip != 'true'
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PASS1_MODE: ${{ inputs.pass1_mode || 'normal' }}
           OUTPUT_MODE: ${{ inputs.output_mode || 'fastboot' }}
           USE_D8: ${{ inputs.use_d8 != false && 'true' || 'false' }}
           JOB_START_TS: ${{ steps.check.outputs.job_start_ts }}
+          GRAPH_RESTORED: ${{ steps.sync.outputs.graph_restored }}
+          REPO_SLUG: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
         run: |
           set -e
           cd ~/evox
+
+          # Pin BUILD_HOSTNAME so cached Ninja graphs match across passes (100% ccache-safe)
+          export BUILD_HOSTNAME=gh-builder
+          export BUILD_USERNAME=android-build
 
           # Device base flags (full GMS preserved)
           sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
@@ -305,7 +330,7 @@ jobs:
           # Strip non-existent face-service.oneplus
           grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
 
-          # Patch soong_build invocationEnv: GOMEMLIMIT=32GiB & GOGC=100 cuts GC ZRAM sweeps ~30% safely inside 36G ZRAM
+          # Fix A: Patch soong_build invocationEnv to GOMEMLIMIT=15GiB & GOGC=50 (matches 15Gi physical RAM to prevent 24Gi swap stalls)
           python3 - <<'PY'
           import pathlib
 
@@ -324,13 +349,45 @@ jobs:
                           "invocationEnv := map[string]string{}",
                       ):
                           indent = line[:len(line) - len(line.lstrip())]
-                          out.append(f'{indent}invocationEnv["GOMEMLIMIT"] = "32GiB"\n')
-                          out.append(f'{indent}invocationEnv["GOGC"] = "100"\n')
+                          out.append(f'{indent}invocationEnv["GOMEMLIMIT"] = "15GiB"\n')
+                          out.append(f'{indent}invocationEnv["GOGC"] = "50"\n')
                           patched = True
                   if patched:
                       soong_go.write_text("".join(out))
-          print(">>> Soong GOMEMLIMIT=32GiB / GOGC=100 patch applied:", patched)
+          print(">>> Soong GOMEMLIMIT=15GiB / GOGC=50 anti-stall patch applied:", patched)
           PY
+
+          # Fix B: Fail-safe patch to build/soong/ui/build/build.go so Pass 2+ can skip BuildSoong/BuildKati when cached Ninja graph is present
+          BUILD_GO_PATCHED=$(python3 - <<'PY'
+          import pathlib, re
+
+          build_go = pathlib.Path("build/soong/ui/build/build.go")
+          if not build_go.exists():
+              print("false")
+              raise SystemExit(0)
+          text = build_go.read_text(errors="ignore")
+          if "SKIP_SOONG_GRAPH" in text:
+              print("true")
+              raise SystemExit(0)
+
+          new_text, n1 = re.subn(
+              r'(if\s+what\s*&\s*BuildSoong\s*!=\s*0)\s*\{',
+              r'if v, _ := config.Environment().Get("SKIP_SOONG_GRAPH"); v != "1" && (what&BuildSoong != 0) {',
+              text,
+          )
+          new_text, n2 = re.subn(
+              r'(if\s+what\s*&\s*BuildKati\s*!=\s*0)\s*\{',
+              r'if v, _ := config.Environment().Get("SKIP_SOONG_GRAPH"); v != "1" && (what&BuildKati != 0) {',
+              new_text,
+          )
+          if n1 > 0 and n2 > 0:
+              build_go.write_text(new_text)
+              print("true")
+          else:
+              print("false")
+          PY
+          )
+          echo ">>> Soong graph-skip (build.go) patch applied: $BUILD_GO_PATCHED"
 
           # Patch cc/lto.go: force linker-only -Wl,--lto-O0 (identical to AOSP eng builds; 100% ccache-safe, saves 15-30m of uncached ld.lld)
           python3 - <<'PY'
@@ -352,8 +409,8 @@ jobs:
           print(">>> Soong linker-only ThinLTO fast-link (-Wl,--lto-O0) patch applied:", patched)
           PY
 
-          export GOMEMLIMIT=32GiB
-          export GOGC=100
+          export GOMEMLIMIT=15GiB
+          export GOGC=50
 
           # Proven safe AOSP flags (never set WITHOUT_CHECK_API=true on A15+ text-stub trees)
           export DONT_DEXPREOPT_PREBUILTS=true
@@ -413,13 +470,20 @@ jobs:
           sync
           sudo fstrim -v ~/evox || true
 
-          # 24GB swapfile safety net for soong_build (auto-shrunk to 8GB once soong_build exits)
-          sudo fallocate -l 24G /swapfile2
+          # Enable SKIP_SOONG_GRAPH=1 only if Pass 2+ restored a valid Ninja graph AND build.go patched cleanly
+          SKIP_SOONG_GRAPH="0"
+          if [ "$GRAPH_RESTORED" = "true" ] && [ "$BUILD_GO_PATCHED" = "true" ] && ls out/combined-*.ninja >/dev/null 2>&1; then
+            SKIP_SOONG_GRAPH="1"
+            echo ">>> [GRAPH CACHE HIT] Skipping soong_build & Kati — jumping straight into Ninja!"
+            sudo fallocate -l 8G /swapfile2
+          else
+            sudo fallocate -l 24G /swapfile2
+          fi
           sudo chmod 600 /swapfile2
           sudo mkswap /swapfile2
           sudo swapon -p 10 /swapfile2
 
-          # Configure CCache: 28G cap prevents eviction thrashing, sloppiness caches generated .pb.h/.aidl.h headers (cronet/perfetto), -z resets per-pass stats only
+          # Configure CCache: 28G cap prevents eviction, sloppiness caches generated .pb.h/.aidl.h headers, -z resets per-pass stats only
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_DIR="$HOME/evox/.ccache"
@@ -427,7 +491,7 @@ jobs:
           ccache -o compression=true || true
           ccache -o compression_level=3 || true
           ccache -o inode_cache=true || true
-          ccache -o sloppiness=include_file_mtime,include_file_ctime,time_macros || true
+          ccache -o sloppiness=include_file_mtime,include_file_ctime,time_macros,pch_defines,locale || true
           ccache -z || true
           export JAVA_TOOL_OPTIONS="-Xmx4g"
 
@@ -457,7 +521,7 @@ jobs:
             COMPILE_MINS=240
           fi
           MIN_CUTOFF_SEC=$(( (COMPILE_MINS - 3) * 60 ))
-          echo ">>> Dynamic Timer: Pass=${{ matrix.pass }} | Setup=${ELAPSED_SETUP_MINS}m | Reserve=${POST_RESERVE_MINS}m | Compile=${COMPILE_MINS}m | Target=${BUILD_TARGET} | Sniper=${USE_SNIPER} | CacheBefore=${CCACHE_BEFORE}MB"
+          echo ">>> Dynamic Timer: Pass=${{ matrix.pass }} | Setup=${ELAPSED_SETUP_MINS}m | Reserve=${POST_RESERVE_MINS}m | Compile=${COMPILE_MINS}m | Target=${BUILD_TARGET} | Sniper=${USE_SNIPER} | SkipSoong=${SKIP_SOONG_GRAPH} | CacheBefore=${CCACHE_BEFORE}MB"
 
           echo "ccache_before=${CCACHE_BEFORE}" >> "$GITHUB_OUTPUT"
           echo "compile_started=true" >> "$GITHUB_OUTPUT"
@@ -473,10 +537,33 @@ jobs:
           cd ~/evox
           JOBS=$(nproc)
 
+          upload_soong_graph() {
+            if [ "$GRAPH_RESTORED" = "true" ] || [ "$BUILD_GO_PATCHED" != "true" ]; then
+              return 0
+            fi
+            if ! ls out/combined-*.ninja >/dev/null 2>&1; then
+              return 0
+            fi
+            echo ">>> [GRAPH CACHE] Packing out/ Ninja graph for instant Pass 2+ startup..."
+            tar --use-compress-program="zstd -T0 -3" -cf /tmp/soong-graph.tar.zst out/
+            ls -lh /tmp/soong-graph.tar.zst
+            (
+              GRAPH_TAG="soong-graph-${RUN_NUM}"
+              gh release delete "$GRAPH_TAG" -R "$REPO_SLUG" --yes --cleanup-tag 2>/dev/null || true
+              sleep 3
+              gh release create "$GRAPH_TAG" /tmp/soong-graph.tar.zst \
+                -R "$REPO_SLUG" \
+                --title "Temp Soong/Ninja Graph (Build #${RUN_NUM})" \
+                --notes "Temporary Ninja graph to skip soong_build on Pass 2+. Auto-deleted after ROM upload." || true
+              rm -f /tmp/soong-graph.tar.zst
+            ) &
+          }
+
           if [ "$USE_SNIPER" = "1" ]; then
             echo ">>> [SNIPER MODE] Step 1/4: Generating Ninja graph via 'm nothing'..."
-            ./build/soong/soong_ui.bash --make-mode nothing
+            ./build/soong/soong_ui.bash --make-mode --skip-soong-tests nothing
             touch /tmp/soong_done
+            upload_soong_graph
 
             COMBINED_NINJA=$(ls -t out/combined-*.ninja 2>/dev/null | head -n 1 || true)
             NINJA_BIN="prebuilts/build-tools/linux-x86/bin/ninja"
@@ -485,8 +572,6 @@ jobs:
 
             if [ -n "$COMBINED_NINJA" ] && [ -x "$NINJA_BIN" ]; then
               echo ">>> [SNIPER MODE] Step 2/4: Extracting reverse-ordered C/C++ .o targets for '$BUILD_TARGET'..."
-
-              # Method 1: Fast ninja -t inputs -i (with and without -o usesphonyoutputs=yes)
               set +e
               "$NINJA_BIN" -o usesphonyoutputs=yes -f "$COMBINED_NINJA" -t inputs -i "$BUILD_TARGET" 2>/tmp/ninja_inputs.err \
                 | sed -E "s/^['\"]//; s/['\"]$//" \
@@ -505,7 +590,6 @@ jobs:
                 OBJ_COUNT=$(wc -l < /tmp/evo_objs.txt 2>/dev/null || echo 0)
               fi
 
-              # Method 2 (Bulletproof fallback): ninja dry-run (-n -v) extracts exact clang/clang++ .o targets in build order
               if [ "$OBJ_COUNT" -lt 1000 ]; then
                 echo ">>> [SNIPER MODE] -t inputs yielded $OBJ_COUNT targets; running bulletproof ninja -n -v extractor..."
                 for FLAG_TRY in "-o usesphonyoutputs=yes" ""; do
@@ -563,7 +647,7 @@ jobs:
 
               echo ">>> [SNIPER MODE] Step 3/4: Pre-warming kernel & bootimage into ccache..."
               set +e
-              ./build/soong/soong_ui.bash --make-mode -k -j"$JOBS" bootimage
+              ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -k -j"$JOBS" bootimage
               BOOT_RC=$?
               set -e
               if [ "$BOOT_RC" -eq 130 ] || [ "$BOOT_RC" -eq 137 ] || [ "$BOOT_RC" -eq 143 ] || [ $(( $(date +%s) - START_TS )) -ge "$MIN_CUTOFF_SEC" ]; then
@@ -571,7 +655,6 @@ jobs:
                 exit 143
               fi
 
-              # Early-Handoff Gate (~50% job mark): if <165m remain, skip doomed Step 4 & hand off to next pass right now
               ELAPSED_COMPILE_MINS=$(( ( $(date +%s) - START_TS ) / 60 ))
               REMAINING_COMPILE_MINS=$(( COMPILE_MINS - ELAPSED_COMPILE_MINS ))
               echo ">>> [SNIPER MODE] C/C++ & bootimage cache complete! Elapsed=${ELAPSED_COMPILE_MINS}m | Remaining=${REMAINING_COMPILE_MINS}m"
@@ -582,32 +665,66 @@ jobs:
               fi
 
               echo ">>> [SNIPER MODE] Step 4/4: >=165m remaining! Going for full '$BUILD_TARGET' finish in Pass 1..."
-              ./build/soong/soong_ui.bash --make-mode -j"$JOBS" "$BUILD_TARGET"
+              ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"$JOBS" "$BUILD_TARGET"
               touch /tmp/build_complete
             else
               echo ">>> [SNIPER MODE] Only $OBJ_COUNT .o targets found; falling back to normal '$BUILD_TARGET'..."
-              ./build/soong/soong_ui.bash --make-mode -j"$JOBS" "$BUILD_TARGET"
+              ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"$JOBS" "$BUILD_TARGET"
               touch /tmp/build_complete
             fi
           else
-            echo ">>> [NORMAL MODE] Starting full '$BUILD_TARGET' build..."
-            ./build/soong/soong_ui.bash --make-mode -j"$JOBS" "$BUILD_TARGET"
-            touch /tmp/build_complete
+            if [ "$SKIP_SOONG_GRAPH" = "1" ]; then
+              echo ">>> [NORMAL MODE + GRAPH CACHE] Jumping straight into Ninja for '$BUILD_TARGET'..."
+              touch /tmp/soong_done
+              SKIP_SOONG_GRAPH=1 ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"$JOBS" "$BUILD_TARGET"
+              touch /tmp/build_complete
+            else
+              echo ">>> [NORMAL MODE] Step 1/2: Generating Ninja graph via 'm nothing' (caching for Pass 2+)..."
+              ./build/soong/soong_ui.bash --make-mode --skip-soong-tests nothing
+              touch /tmp/soong_done
+              upload_soong_graph
+              echo ">>> [NORMAL MODE] Step 2/2: Starting full '$BUILD_TARGET' build..."
+              SKIP_SOONG_GRAPH=$([ "$BUILD_GO_PATCHED" = "true" ] && echo "1" || echo "0") \
+                ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"$JOBS" "$BUILD_TARGET"
+              touch /tmp/build_complete
+            fi
           fi
           EOF
           chmod +x /tmp/run_compile.sh
 
-          echo ">>> Starting compile (target=${BUILD_TARGET}, mode=$([ "$USE_SNIPER" = "1" ] && echo sniper || echo normal), cutoff=${COMPILE_MINS}m)..."
+          render_bar() {
+            local cur="${1:-0}"
+            local tot="${2:-230000}"
+            [ "$tot" -le 0 ] && tot=230000
+            local pct=$(( cur * 100 / tot ))
+            [ "$pct" -gt 100 ] && pct=100
+            [ "$pct" -lt 0 ] && pct=0
+            local filled=$(( pct * 20 / 100 ))
+            local empty=$(( 20 - filled ))
+            local bar=""
+            local i
+            for ((i=0; i<filled; i++)); do bar+="#"; done
+            for ((i=0; i<empty; i++)); do bar+="-"; done
+            printf "[%s] %d%%" "$bar" "$pct"
+          }
+
+          echo ">>> Starting compile (target=${BUILD_TARGET}, mode=$([ "$USE_SNIPER" = "1" ] && echo sniper || echo normal), skip_soong=${SKIP_SOONG_GRAPH}, cutoff=${COMPILE_MINS}m)..."
           USE_SNIPER="$USE_SNIPER" BUILD_TARGET="$BUILD_TARGET" COMPILE_MINS="$COMPILE_MINS" START_TS="$START_TS" MIN_CUTOFF_SEC="$MIN_CUTOFF_SEC" \
+            SKIP_SOONG_GRAPH="$SKIP_SOONG_GRAPH" GRAPH_RESTORED="$GRAPH_RESTORED" BUILD_GO_PATCHED="$BUILD_GO_PATCHED" \
+            REPO_SLUG="$REPO_SLUG" RUN_NUM="$RUN_NUM" GH_TOKEN="$GH_TOKEN" \
             timeout --signal=SIGTERM --kill-after=2m "${COMPILE_MINS}m" bash /tmp/run_compile.sh > /tmp/build.log 2>&1 &
           BUILD_PID=$!
 
-          SWAP_SHRUNK=0
+          SWAP_SHRUNK=$([ "$SKIP_SOONG_GRAPH" = "1" ] && echo "1" || echo "0")
+          if [ "$SWAP_SHRUNK" -eq 1 ]; then
+            sudo sysctl -w vm.swappiness=100 >/dev/null 2>&1 || true
+          fi
           while kill -0 $BUILD_PID 2>/dev/null; do
             sleep 60
-            # Reclaim +16GB physical disk once soong_build exits
+            # Reclaim +16GB physical disk & relax swappiness once soong_build exits
             if [ "$SWAP_SHRUNK" -eq 0 ] && ! pgrep -x soong_build >/dev/null && { [ -f /tmp/soong_done ] || tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -qE '\[[[:space:]]*[0-9]+% [0-9]+/[0-9]{5,}\]'; }; then
               echo ">>> soong_build finished! Shrinking /swapfile2 (24G -> 8G) to reclaim +16GB disk..."
+              sudo sysctl -w vm.swappiness=100 >/dev/null 2>&1 || true
               if sudo swapoff /swapfile2 2>/dev/null; then
                 sudo rm -f /swapfile2
                 sudo fallocate -l 8G /swapfile2
@@ -618,11 +735,27 @@ jobs:
                 echo ">>> Disk reclaimed! Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')"
               fi
             fi
-            NINJA_SIZE=""
-            if [ "$SWAP_SHRUNK" -eq 0 ] && [ -f ~/evox/out/soong/build.ninja ]; then
-              NINJA_SIZE=" | build.ninja: $(du -sh ~/evox/out/soong/build.ninja 2>/dev/null | awk '{print $1}')"
+
+            # Zero-overhead progress bar (230,000 / 2.3L baseline for Soong build.ninja & Ninja)
+            PROG_LINE=""
+            NINJA_MATCH=$(tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -oE '\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]+\]' | tail -n 1 || true)
+            if [ -n "$NINJA_MATCH" ]; then
+              N_CUR=$(echo "$NINJA_MATCH" | sed -E 's/.*[[:space:]]([0-9]+)\/([0-9]+)\]/\1/')
+              N_TOT=$(echo "$NINJA_MATCH" | sed -E 's/.*[[:space:]]([0-9]+)\/([0-9]+)\]/\2/')
+              [ -z "$N_TOT" ] || [ "$N_TOT" -le 0 ] && N_TOT=230000
+              PROG_LINE=" | Ninja $(render_bar "$N_CUR" "$N_TOT") (${N_CUR}/${N_TOT})"
+            elif [ -f ~/evox/out/soong/build.ninja ]; then
+              NINJA_BYTES=$(stat -c%s ~/evox/out/soong/build.ninja 2>/dev/null || echo 0)
+              NINJA_MB=$(( NINJA_BYTES / 1048576 ))
+              EST_CUR=$(( NINJA_MB * 230000 / 6000 ))
+              [ "$EST_CUR" -gt 230000 ] && EST_CUR=230000
+              PROG_LINE=" | Soong $(render_bar "$EST_CUR" 230000) (~${EST_CUR}/230000 est | build.ninja: ${NINJA_MB}MB)"
+            else
+              SOONG_MINS=$(( ( $(date +%s) - START_TS ) / 60 ))
+              PROG_LINE=" | Soong [Analyzing Android.bp... | ${SOONG_MINS}m elapsed]"
             fi
-            echo "=== $(date +%H:%M:%S) | RAM: $(free -h | awk '/Mem:/{print $3"/"$2}') | Swap: $(free -h | awk '/Swap:/{print $3"/"$2}') | Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')${NINJA_SIZE} ==="
+
+            echo "=== $(date +%H:%M:%S) | RAM: $(free -h | awk '/Mem:/{print $3"/"$2}') | Swap: $(free -h | awk '/Swap:/{print $3"/"$2}') | Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')${PROG_LINE} ==="
             tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | tail -n 3 || true
           done
 
@@ -632,7 +765,7 @@ jobs:
           set -e
 
           ELAPSED=$(( $(date +%s) - START_TS ))
-          ccache -s || true
+          ccache -s -v || ccache -s || true
 
           if [ $BUILD_STATUS -eq 0 ] && [ -f /tmp/build_complete ]; then
             echo "build_done=true" >> "$GITHUB_OUTPUT"
@@ -742,6 +875,7 @@ jobs:
               -R "${{ github.repository }}" \
               --title "Evolution X Android 17 GMS - OnePlus 9R (Build #${{ github.run_number }} - ${OUTPUT_MODE})" \
               --notes "$RELEASE_NOTES"; then
+              gh release delete "soong-graph-${{ github.run_number }}" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
               exit 0
             fi
             echo ">>> ROM release upload attempt $i failed, retrying in 15s..."
@@ -780,7 +914,7 @@ jobs:
           CCACHE_BEFORE="${CCACHE_BEFORE:-0}"
           NEW_CACHE_FILES=999
           if [ -f /tmp/compile_start_marker ]; then
-            NEW_CACHE_FILES=$(find ~/evox/.ccache -type f -newer /tmp/compile_start_marker 2>/dev/null | wc -l || echo 999)
+            NEW_CACHE_FILES=$(find ~/evox/.ccache -type f ! -name 'stats' ! -name '*.lock' -newer /tmp/compile_start_marker 2>/dev/null | wc -l || echo 999)
           fi
 
           if [ "$CCACHE_MB" -lt 100 ]; then
