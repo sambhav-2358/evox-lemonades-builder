@@ -99,7 +99,8 @@ jobs:
           for d in \
             /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
             /opt/hostedtoolcache/* /usr/local/share/boost /usr/local/share/chromium \
-            /usr/local/share/swift /usr/local/julia* /var/lib/docker /opt/az \
+            /usr/share/swift /usr/local/share/swift /usr/local/share/codeql \
+            /usr/local/julia* /var/lib/docker /opt/az \
             /usr/share/miniconda /usr/local/share/powershell /usr/local/aws* \
             /usr/local/share/vcpkg /usr/lib/google-cloud-sdk /usr/lib/jvm \
             /opt/google /opt/microsoft /opt/pipx /opt/mssql-tools* \
@@ -545,14 +546,16 @@ jobs:
           source build/envsetup.sh
           breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
 
-          # Override any CCACHE_DIR/CCACHE_MAXSIZE/direct_mode changes made by Evolution X envsetup/breakfast
+          # Override any CCACHE_DIR/CCACHE_MAXSIZE/direct_mode/sloppiness changes made by Evolution X envsetup/breakfast
           export BUILD_HOSTNAME=gh-builder
           export BUILD_USERNAME=android-build
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_DIR="$HOME/evox/.ccache"
-          unset CCACHE_MAXSIZE CCACHE_NODIRECT CCACHE_READONLY
+          unset CCACHE_MAXSIZE CCACHE_NODIRECT CCACHE_DIRECT CCACHE_READONLY CCACHE_SLOPPINESS
           export CCACHE_MAXSIZE=28G
+          export CCACHE_DIRECT=true
+          export CCACHE_SLOPPINESS=include_file_mtime,include_file_ctime,time_macros,pch_defines,locale
 
           rm -rf .repo
           sync
@@ -615,7 +618,7 @@ jobs:
           echo "ccache_before=${CCACHE_BEFORE}" >> "$GITHUB_OUTPUT"
           echo "compile_started=true" >> "$GITHUB_OUTPUT"
           echo "build_target=${BUILD_TARGET}" >> "$GITHUB_OUTPUT"
-          rm -f /tmp/soong_done /tmp/build_complete /tmp/sniper_early_handoff /tmp/evo_objs.txt /tmp/evo_chunk_* /tmp/ninja_inputs.err
+          rm -f /tmp/soong_done /tmp/build_complete /tmp/sniper_early_handoff /tmp/disk_guard_cutoff /tmp/evo_objs.txt /tmp/evo_chunk_* /tmp/ninja_inputs.err
           touch /tmp/compile_start_marker
           START_TS=$(date +%s)
 
@@ -626,6 +629,32 @@ jobs:
           cd ~/evox
           JOBS=$(nproc)
           SKIP_AFTER_NOTHING=$([ "$SOONG_SKIP_PATCHED" = "true" ] && echo "1" || echo "0")
+
+          run_soong_ui_with_skip() {
+            local use_skip="$1"
+            local extra_flags="$2"
+            local target="$3"
+            local try_ts rc
+            try_ts=$(date +%s)
+            set +e
+            if [ "$use_skip" = "1" ]; then
+              # shellcheck disable=SC2086
+              SKIP_SOONG_GRAPH=1 ./build/soong/soong_ui.bash --make-mode --skip-soong-tests $extra_flags -j"$JOBS" "$target"
+              rc=$?
+              if [ "$rc" -ne 0 ] && [ "$rc" -ne 130 ] && [ "$rc" -ne 137 ] && [ "$rc" -ne 143 ] && [ $(( $(date +%s) - try_ts )) -lt 300 ]; then
+                echo ">>> [GRAPH CACHE] Fast-skip exited $rc in <5m for '$target'; falling back cleanly to full soong_build..."
+                # shellcheck disable=SC2086
+                ./build/soong/soong_ui.bash --make-mode --skip-soong-tests $extra_flags -j"$JOBS" "$target"
+                rc=$?
+              fi
+            else
+              # shellcheck disable=SC2086
+              ./build/soong/soong_ui.bash --make-mode --skip-soong-tests $extra_flags -j"$JOBS" "$target"
+              rc=$?
+            fi
+            set -e
+            return "$rc"
+          }
 
           upload_soong_graph() {
             if [ "$GRAPH_RESTORED" = "true" ] || [ "$SOONG_SKIP_PATCHED" != "true" ]; then
@@ -759,7 +788,7 @@ jobs:
 
               echo ">>> [SNIPER MODE] Step 3/4: Pre-warming kernel & bootimage into ccache..."
               set +e
-              SKIP_SOONG_GRAPH="$SKIP_AFTER_NOTHING" ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -k -j"$JOBS" bootimage
+              run_soong_ui_with_skip "$SKIP_AFTER_NOTHING" "-k" "bootimage"
               BOOT_RC=$?
               set -e
               if [ "$BOOT_RC" -eq 130 ] || [ "$BOOT_RC" -eq 137 ] || [ "$BOOT_RC" -eq 143 ] || [ $(( $(date +%s) - START_TS )) -ge "$MIN_CUTOFF_SEC" ]; then
@@ -777,27 +806,17 @@ jobs:
               fi
 
               echo ">>> [SNIPER MODE] Step 4/4: >=135m remaining! Going for full '$BUILD_TARGET' finish in this pass..."
-              SKIP_SOONG_GRAPH="$SKIP_AFTER_NOTHING" ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"$JOBS" "$BUILD_TARGET"
+              run_soong_ui_with_skip "$SKIP_AFTER_NOTHING" "" "$BUILD_TARGET"
               touch /tmp/build_complete
             else
               echo ">>> [SNIPER MODE] Only $OBJ_COUNT .o targets found; falling back to normal '$BUILD_TARGET'..."
-              SKIP_SOONG_GRAPH="$SKIP_AFTER_NOTHING" ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"$JOBS" "$BUILD_TARGET"
+              run_soong_ui_with_skip "$SKIP_AFTER_NOTHING" "" "$BUILD_TARGET"
               touch /tmp/build_complete
             fi
           else
             if [ "$SKIP_SOONG_GRAPH" = "1" ]; then
               echo ">>> [NORMAL MODE + GRAPH CACHE] Jumping straight into Ninja for '$BUILD_TARGET'..."
-              GRAPH_TRY_TS=$(date +%s)
-              set +e
-              SKIP_SOONG_GRAPH=1 ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"$JOBS" "$BUILD_TARGET"
-              GRAPH_RC=$?
-              set -e
-              if [ "$GRAPH_RC" -ne 0 ] && [ $(( $(date +%s) - GRAPH_TRY_TS )) -lt 300 ]; then
-                echo ">>> [GRAPH CACHE] Fast-skip exited $GRAPH_RC in <5m; falling back cleanly to full soong_build..."
-                ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"$JOBS" "$BUILD_TARGET"
-              elif [ "$GRAPH_RC" -ne 0 ]; then
-                exit "$GRAPH_RC"
-              fi
+              run_soong_ui_with_skip "1" "" "$BUILD_TARGET"
               touch /tmp/build_complete
             elif [ "$SOONG_SKIP_PATCHED" = "true" ]; then
               echo ">>> [NORMAL MODE] Step 1/2: Generating Ninja graph via 'm nothing' (caching for Pass 2+)..."
@@ -805,11 +824,11 @@ jobs:
               touch /tmp/soong_done
               upload_soong_graph
               echo ">>> [NORMAL MODE] Step 2/2: Starting full '$BUILD_TARGET' build..."
-              SKIP_SOONG_GRAPH=1 ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"$JOBS" "$BUILD_TARGET"
+              run_soong_ui_with_skip "1" "" "$BUILD_TARGET"
               touch /tmp/build_complete
             else
               echo ">>> [NORMAL MODE] Starting full '$BUILD_TARGET' build directly..."
-              ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"$JOBS" "$BUILD_TARGET"
+              run_soong_ui_with_skip "0" "" "$BUILD_TARGET"
               touch /tmp/build_complete
             fi
           fi
@@ -860,16 +879,22 @@ jobs:
               fi
             fi
 
-            # Dynamic low-disk guard: if <8GB free during normal ROM build, flip ccache read-only (still serves 100% of hits) & trim
-            ROOT_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
-            if [ "$SWAP_REMOVED" -eq 1 ] && [ "${ROOT_FREE_MB:-99999}" -lt 8000 ]; then
-              if [ "$CCACHE_RO_TRIGGERED" -eq 0 ] && [ "$USE_SNIPER" != "1" ]; then
+            # Periodic Btrfs fstrim (every 20m) + dynamic low-disk guard (<8GB flips ccache read-only; <1.5GB stops cleanly to save ccache)
+            if [ "$SWAP_REMOVED" -eq 1 ]; then
+              CUR_TS=$(date +%s)
+              ROOT_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
+              if [ "${ROOT_FREE_MB:-99999}" -lt 1500 ]; then
+                echo ">>> [DISK EMERGENCY] Physical disk <1.5GB (${ROOT_FREE_MB}MB). Stopping Ninja cleanly to save ccache!"
+                touch /tmp/disk_guard_cutoff
+                kill -TERM "$BUILD_PID" 2>/dev/null || true
+                break
+              fi
+              if [ "${ROOT_FREE_MB:-99999}" -lt 8000 ] && [ "$CCACHE_RO_TRIGGERED" -eq 0 ] && [ "$USE_SNIPER" != "1" ]; then
                 echo ">>> [DISK GUARD] Physical disk <8GB (${ROOT_FREE_MB}MB). Switching ccache to read_only=true to protect ROM finish..."
                 ccache -d ~/evox/.ccache -o read_only=true || true
                 CCACHE_RO_TRIGGERED=1
               fi
-              CUR_TS=$(date +%s)
-              if [ $(( CUR_TS - LAST_TRIM_TS )) -ge 900 ]; then
+              if [ $(( CUR_TS - LAST_TRIM_TS )) -ge 1200 ] || { [ "${ROOT_FREE_MB:-99999}" -lt 8000 ] && [ $(( CUR_TS - LAST_TRIM_TS )) -ge 600 ]; }; then
                 sudo fstrim ~/evox 2>/dev/null || true
                 LAST_TRIM_TS="$CUR_TS"
               fi
@@ -910,9 +935,9 @@ jobs:
           elif [ $BUILD_STATUS -eq 0 ] && [ -f /tmp/sniper_early_handoff ]; then
             echo "build_done=false" >> "$GITHUB_OUTPUT"
             echo ">>> Sniper early handoff triggered cleanly. Saving warm cache & starting next pass..."
-          elif [ $BUILD_STATUS -eq 124 ] || { { [ $BUILD_STATUS -eq 130 ] || [ $BUILD_STATUS -eq 137 ] || [ $BUILD_STATUS -eq 143 ]; } && [ $ELAPSED -ge $MIN_CUTOFF_SEC ]; }; then
+          elif [ -f /tmp/disk_guard_cutoff ] || [ $BUILD_STATUS -eq 124 ] || { { [ $BUILD_STATUS -eq 130 ] || [ $BUILD_STATUS -eq 137 ] || [ $BUILD_STATUS -eq 143 ]; } && [ $ELAPSED -ge $MIN_CUTOFF_SEC ]; }; then
             echo "build_done=false" >> "$GITHUB_OUTPUT"
-            echo ">>> Safe ${COMPILE_MINS}m cutoff reached. Saving ccache for next pass..."
+            echo ">>> Safe cutoff reached (time or 1.5GB disk guard). Saving ccache for next pass..."
           else
             echo "=== BUILD FAILED (exit $BUILD_STATUS) - LAST 80 LINES ==="
             tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | tail -n 80
@@ -1062,8 +1087,8 @@ jobs:
             echo ">>> Cache already warm (${CCACHE_BEFORE}MB -> ${CCACHE_MB}MB, ${NEW_CACHE_FILES} new files). Skipping redundant upload to start next pass faster!"
             exit 0
           fi
-          if [ -z "$BUILD_DONE" ] && [ "$CCACHE_MB" -le $((CCACHE_BEFORE + 50)) ]; then
-            echo ">>> Build failed before adding significant cache (${CCACHE_BEFORE}MB -> ${CCACHE_MB}MB); skipping re-upload."
+          if [ -z "$BUILD_DONE" ] && [ "$CCACHE_MB" -le $((CCACHE_BEFORE + 50)) ] && [ "$NEW_CACHE_FILES" -lt 200 ]; then
+            echo ">>> Build failed before adding significant cache (${CCACHE_BEFORE}MB -> ${CCACHE_MB}MB, ${NEW_CACHE_FILES} new files); skipping re-upload."
             exit 0
           fi
 
