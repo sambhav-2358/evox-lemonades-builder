@@ -330,35 +330,47 @@ jobs:
           CUSTOM_LOCALES :=
           MK
 
-          # Strip user-selected non-essential apps from BOTH Soong (PRODUCT_PACKAGES) & Kati (keeps Chrome/WebView, Pixel Recorder & TalkBack/Accessibility)
-          if [ -f build/make/core/product_config.mk ] && ! grep -q "CI_STRIP_PACKAGES" build/make/core/product_config.mk; then
-            cat <<'MK' >> build/make/core/product_config.mk
+          # Strip user-selected non-essential apps BEFORE $(call readonly-product-vars) so PRODUCT_PACKAGES is still writable
+          python3 - <<'PY'
+          import pathlib
 
-          # --- CI Non-Essential App Strip ---
-          CI_STRIP_PACKAGES := \
-            Aperture \
-            Glimpse \
-            Twelve \
-            Seedvault \
-            Updater \
-            Etar \
-            Recorder \
-            LineageRecorder \
-            EasterEgg \
-            Calculator \
-            ExactCalculator \
-            CalculatorGoogle \
-            CalculatorGooglePrebuilt \
-            AndroidAuto \
-            AndroidAutoStub \
-            AndroidAutoStubPrebuilt \
-            PixelTips \
-            TipsPrebuilt
-          PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCT_PACKAGES))
-          PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_PACKAGES))
-          MK
-            echo ">>> Applied non-essential app strip filter in build/make/core/product_config.mk"
-          fi
+          p = pathlib.Path("build/make/core/product_config.mk")
+          if p.exists():
+              text = p.read_text(errors="ignore")
+              marker = "$(call readonly-product-vars)"
+              if "CI_STRIP_PACKAGES" not in text and marker in text:
+                  snippet = "\n".join([
+                      "# --- CI Non-Essential App Strip (before readonly-product-vars) ---",
+                      "CI_STRIP_PACKAGES := \\",
+                      "  Aperture \\",
+                      "  Glimpse \\",
+                      "  Twelve \\",
+                      "  Seedvault \\",
+                      "  Updater \\",
+                      "  Etar \\",
+                      "  Recorder \\",
+                      "  LineageRecorder \\",
+                      "  EasterEgg \\",
+                      "  Calculator \\",
+                      "  ExactCalculator \\",
+                      "  CalculatorGoogle \\",
+                      "  CalculatorGooglePrebuilt \\",
+                      "  AndroidAuto \\",
+                      "  AndroidAutoStub \\",
+                      "  AndroidAutoStubPrebuilt \\",
+                      "  PixelTips \\",
+                      "  TipsPrebuilt",
+                      "PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCT_PACKAGES))",
+                      "ifneq ($(INTERNAL_PRODUCT),)",
+                      "PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_PACKAGES))",
+                      "endif",
+                      "",
+                  ])
+                  p.write_text(text.replace(marker, snippet + marker, 1))
+                  print(">>> Applied non-essential app strip filter before readonly-product-vars in build/make/core/product_config.mk")
+              else:
+                  print(">>> Skipped app strip filter (marker not found or already applied)")
+          PY
 
           # Trim 100+ locales to English (en_US en_IN) safely without touching density tags
           python3 - <<'PY'
