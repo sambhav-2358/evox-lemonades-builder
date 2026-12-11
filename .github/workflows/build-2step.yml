@@ -90,17 +90,25 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         uses: actions/checkout@v4
 
-      - name: Fast Parallel Cleanup, 36GB zstd ZRAM, MGLRU, Space-Safe Btrfs & Build Tools
+      - name: Deep Safe Cleanup, 36GB zstd ZRAM, MGLRU, zstd:3 Btrfs & Build Tools
         if: steps.check.outputs.skip != 'true'
         run: |
           set -e
           sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          # Remove only confirmed unused runner SDKs/browsers/DBs (never touches /usr/lib/llvm-* or runner internals)
           for d in \
             /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
             /opt/hostedtoolcache/* /usr/local/share/boost /usr/local/share/chromium \
             /usr/local/share/swift /usr/local/julia* /var/lib/docker /opt/az \
             /usr/share/miniconda /usr/local/share/powershell /usr/local/aws* \
-            /usr/local/share/vcpkg; do
+            /usr/local/share/vcpkg /usr/lib/google-cloud-sdk /usr/lib/jvm \
+            /opt/google /opt/microsoft /opt/pipx /opt/mssql-tools* \
+            /usr/lib/firefox /usr/lib/mono /usr/share/gradle* /usr/share/apache-maven* \
+            /usr/share/kotlinc /usr/share/sbt /usr/share/ri /usr/local/lib/node_modules \
+            /usr/local/graalvm* /usr/local/share/chromedriver* /usr/local/share/edge_driver \
+            /usr/local/share/gecko_driver /usr/local/share/phantomjs* \
+            /usr/share/mysql /usr/lib/postgresql /usr/share/rust* \
+            /home/runner/.rustup /home/runner/.cargo /root/.rustup /root/.cargo; do
             (sudo rm -rf "$d" 2>/dev/null || true) &
           done
           wait
@@ -113,11 +121,16 @@ jobs:
             liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev \
             libxml2 libxml2-utils lzop pngcrush rsync schedtool \
             squashfs-tools xsltproc zip zlib1g-dev python3-mako zstd ca-certificates
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
           gh --version
 
           # 36GB zstd ZRAM (highest compression ratio keeps more uncompressed RAM free under 26Gi+ soong_build heap)
           if ! sudo modprobe zram 2>/dev/null; then
+            sudo apt-get update
             sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo apt-get clean
+            sudo rm -rf /var/lib/apt/lists/*
             sudo modprobe zram
           fi
           ZDEV=$(sudo zramctl --find --algorithm zstd --size 36G || sudo zramctl --find --algorithm zstd --size 32G)
@@ -136,12 +149,12 @@ jobs:
             vm.dirty_expire_centisecs=6000 \
             2>/dev/null || sudo sysctl -w vm.swappiness=100 vm.page-cluster=0
 
-          # 250GB sparse Btrfs loopback (compress=zstd:1 skips already-compressed .ccache/.apk/.jar while compressing source & out/)
+          # 250GB sparse Btrfs loopback (compress=zstd:3 skips incompressible .ccache/.apk/.jar while saving 4-7GB on source & out/)
           sudo truncate -s 250G /btrfs_build.img
           sudo mkfs.btrfs -q /btrfs_build.img
           mkdir -p ~/evox
-          sudo mount -o loop,compress=zstd:1,noatime,nodiratime,commit=120,ssd,space_cache=v2,discard=async /btrfs_build.img ~/evox \
-            || sudo mount -o loop,compress=zstd:1,noatime,discard=async /btrfs_build.img ~/evox
+          sudo mount -o loop,compress=zstd:3,noatime,nodiratime,commit=120,ssd,space_cache=v2,discard=async /btrfs_build.img ~/evox \
+            || sudo mount -o loop,compress=zstd:3,noatime,discard=async /btrfs_build.img ~/evox
           sudo chown -R $USER:$USER ~/evox
 
           mkdir -p ~/bin ~/evox/.ccache
@@ -226,7 +239,7 @@ jobs:
           mkdir -p .repo/local_manifests
           cp "$GITHUB_WORKSPACE/lemonades.xml" .repo/local_manifests/lemonades.xml
 
-          # Space-safe 2-batch sync with eatmydata at proven -j8 speed (with 15s cooldown before -j4 retry on AOSP 429/RESOURCE_EXHAUSTED)
+          # Space-safe 2-batch sync with eatmydata at proven -j8 speed (with 15s cooldown before -j4 retry on AOSP RESOURCE_EXHAUSTED)
           repo manifest -o /tmp/resolved.xml
           python3 -c 'import xml.etree.ElementTree as ET; paths=sorted({p.get("path") or p.get("name") for p in ET.parse("/tmp/resolved.xml").findall(".//project") if (p.get("path") or p.get("name"))}); open("/tmp/batch1.txt","w").write("\n".join(p for p in paths if not p.startswith("prebuilts/"))+"\n"); open("/tmp/batch2.txt","w").write("\n".join(p for p in paths if p.startswith("prebuilts/"))+"\n")'
           eatmydata xargs -a /tmp/batch1.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || { sleep 15; eatmydata xargs -a /tmp/batch1.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync; }
@@ -247,13 +260,13 @@ jobs:
 
           if ls /tmp/ccache_dl/ccache.tar.zst.* >/dev/null 2>&1; then
             echo ">>> Extracting ccache into ~/evox/.ccache..."
-            LC_ALL=C cat /tmp/ccache_dl/ccache.tar.zst.* | eatmydata tar --use-compress-program="zstd -d -T0" -xf - -C ~/evox
+            LC_ALL=C cat /tmp/ccache_dl/ccache.tar.zst.* | eatmydata tar --use-compress-program="zstd -d" -xf - -C ~/evox
             rm -rf /tmp/ccache_dl
             echo ">>> CCache restore complete!"
           fi
           if ls /tmp/soong_graph_dl/soong-graph.tar.zst* >/dev/null 2>&1; then
             echo ">>> Extracting cached Soong/Ninja graph into ~/evox/out..."
-            LC_ALL=C cat /tmp/soong_graph_dl/soong-graph.tar.zst* | eatmydata tar --use-compress-program="zstd -d -T0" -xf - -C ~/evox
+            LC_ALL=C cat /tmp/soong_graph_dl/soong-graph.tar.zst* | eatmydata tar --use-compress-program="zstd -d" -xf - -C ~/evox
             rm -rf /tmp/soong_graph_dl
             echo "graph_restored=true" >> "$GITHUB_OUTPUT"
             echo ">>> Soong/Ninja graph restore complete!"
@@ -294,6 +307,9 @@ jobs:
 
           export BUILD_HOSTNAME=gh-builder
           export BUILD_USERNAME=android-build
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export CCACHE_DIR="$HOME/evox/.ccache"
 
           # Device base flags (full GMS preserved)
           sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
@@ -350,86 +366,124 @@ jobs:
           # Strip non-existent face-service.oneplus
           grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
 
-          # Patch soong_build invocationEnv: GOMEMLIMIT=30GiB & GOGC=80 (fits 36G zstd ZRAM cleanly without 15GiB GC thrashing)
-          python3 - <<'PY'
-          import pathlib
+          # Patch soong.go (GOMEMLIMIT=30GiB/GOGC=80 + SKIP_SOONG_GRAPH early return in runSoong) & kati.go (runKatiBuild/runKatiPackage)
+          # Preserves genKatiSuffix & createCombinedBuildNinjaFile in build.go so Ninja gets the exact combined-*.ninja & env-*.sh
+          SOONG_SKIP_PATCHED=$(python3 - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          gofmt = pathlib.Path("prebuilts/go/linux-x86/bin/gofmt")
+          def gofmt_ok(path):
+              if not gofmt.exists():
+                  return True
+              r = subprocess.run([str(gofmt), "-e", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+              if r.returncode != 0:
+                  sys.stderr.write(f">>> [WARN] {path} failed gofmt check:\n{r.stderr}\n")
+                  return False
+              return True
 
           soong_go = pathlib.Path("build/soong/ui/build/soong.go")
-          patched = False
+          kati_go = pathlib.Path("build/soong/ui/build/kati.go")
+
+          # 1) Apply GOMEMLIMIT=30GiB / GOGC=80 to soong.go first
+          mem_patched = False
           if soong_go.exists():
-              text = soong_go.read_text(errors="ignore")
-              if '"GOMEMLIMIT"' not in text:
-                  lines = text.splitlines(keepends=True)
+              orig_s = soong_go.read_text(errors="ignore")
+              if '"GOMEMLIMIT"' not in orig_s:
+                  lines = orig_s.splitlines(keepends=True)
                   out = []
                   for line in lines:
                       out.append(line)
                       s = line.strip()
-                      if not patched and s in (
+                      if not mem_patched and s in (
                           "invocationEnv := make(map[string]string)",
                           "invocationEnv := map[string]string{}",
                       ):
                           indent = line[:len(line) - len(line.lstrip())]
                           out.append(f'{indent}invocationEnv["GOMEMLIMIT"] = "30GiB"\n')
                           out.append(f'{indent}invocationEnv["GOGC"] = "80"\n')
-                          patched = True
-                  if patched:
+                          mem_patched = True
+                  if mem_patched:
                       soong_go.write_text("".join(out))
-          print(">>> Soong GOMEMLIMIT=30GiB / GOGC=80 patch applied:", patched)
-          PY
+                      if not gofmt_ok(soong_go):
+                          soong_go.write_text(orig_s)
+                          mem_patched = False
+          sys.stderr.write(f">>> Soong GOMEMLIMIT=30GiB / GOGC=80 patch applied: {mem_patched}\n")
 
-          # Patch build/soong/ui/build/build.go (matches modern A17 RunSoong/RunKati AND legacy BuildSoong/BuildKati; zero new imports)
-          BUILD_GO_PATCHED=$(python3 - <<'PY'
-          import pathlib, re, sys
-
-          build_go = pathlib.Path("build/soong/ui/build/build.go")
-          if not build_go.exists():
+          # 2) Apply SKIP_SOONG_GRAPH early returns to void functions runSoong, runKatiBuild, runKatiPackage
+          if not (soong_go.exists() and kati_go.exists()):
               print("false")
               raise SystemExit(0)
-          text = build_go.read_text(errors="ignore")
-          if "SKIP_SOONG_GRAPH" in text:
-              print("true")
-              raise SystemExit(0)
 
-          new_text, n1 = re.subn(
-              r'if\s+what\s*&\s*(RunSoong|BuildSoong)\s*!=\s*0\s*\{',
-              r'if v, _ := config.Environment().Get("SKIP_SOONG_GRAPH"); v != "1" && (what&\1 != 0) {',
-              text,
+          base_s = soong_go.read_text(errors="ignore")
+          base_k = kati_go.read_text(errors="ignore")
+
+          def inject_skip(src, fn_name, pat):
+              if f"Skipping {fn_name}" in src:
+                  return src, 1
+              def repl(m):
+                  hdr, ctx_v, cfg_v = m.group(1), m.group(2), m.group(3)
+                  return (
+                      f'{hdr}\n'
+                      f'\tif {cfg_v}.Environment().IsEnvTrue("SKIP_SOONG_GRAPH") {{\n'
+                      f'\t\t{ctx_v}.Println(">>> [SKIP_SOONG_GRAPH] Skipping {fn_name} (using cached Ninja graph)")\n'
+                      f'\t\treturn\n'
+                      f'\t}}'
+                  )
+              return re.subn(pat, repl, src, count=1)
+
+          new_s, ns = inject_skip(
+              base_s,
+              "runSoong",
+              r'(?m)^(func\s+runSoong\(\s*(\w+)\s+Context\s*,\s*(\w+)\s+Config\s*\)\s*\{)',
           )
-          new_text, n2 = re.subn(
-              r'if\s+what\s*&\s*(RunKati|BuildKati)\s*!=\s*0\s*\{',
-              r'if v, _ := config.Environment().Get("SKIP_SOONG_GRAPH"); v != "1" && (what&\1 != 0) {',
-              new_text,
+          new_k, nk1 = inject_skip(
+              base_k,
+              "runKatiBuild",
+              r'(?m)^(func\s+runKatiBuild\(\s*(\w+)\s+Context\s*,\s*(\w+)\s+Config\s*\)\s*\{)',
           )
-          if n1 > 0 and n2 > 0:
-              build_go.write_text(new_text)
-              print("true")
+          new_k, nk2 = inject_skip(
+              new_k,
+              "runKatiPackage",
+              r'(?m)^(func\s+runKatiPackage\(\s*(\w+)\s+Context\s*,\s*(\w+)\s+Config(?:\s*,[^\)]*)?\)\s*\{)',
+          )
+
+          if ns > 0 and nk1 > 0:
+              soong_go.write_text(new_s)
+              kati_go.write_text(new_k)
+              if gofmt_ok(soong_go) and gofmt_ok(kati_go):
+                  sys.stderr.write(f">>> Soong/Kati graph-skip patch applied (runSoong={ns}, runKatiBuild={nk1}, runKatiPackage={nk2})\n")
+                  print("true")
+                  raise SystemExit(0)
+              soong_go.write_text(base_s)
+              kati_go.write_text(base_k)
           else:
-              sys.stderr.write(f">>> [DEBUG] build.go match counts: soong={n1}, kati={n2}\n")
-              for ln in text.splitlines():
-                  if "what&" in ln and ("Soong" in ln or "Kati" in ln):
-                      sys.stderr.write(f">>> [DEBUG] build.go line: {ln.strip()}\n")
-              print("false")
+              sys.stderr.write(f">>> [WARN] Could not match runSoong/runKatiBuild signatures (ns={ns}, nk1={nk1}, nk2={nk2})\n")
+          print("false")
           PY
           )
-          echo ">>> Soong graph-skip (build.go) patch applied: $BUILD_GO_PATCHED"
+          echo ">>> Soong graph-skip ready: $SOONG_SKIP_PATCHED"
 
-          # Patch cc/lto.go: force linker-only -Wl,--lto-O0 (identical to AOSP eng builds; 100% ccache-safe, saves 15-30m of uncached ld.lld)
+          # Patch cc/lto.go: force linker-only -Wl,--lto-O0 (identical to AOSP eng builds; 100% ccache-safe, gofmt-verified)
           python3 - <<'PY'
-          import pathlib, re
+          import pathlib, re, subprocess
 
           lto_go = pathlib.Path("build/soong/cc/lto.go")
           patched = False
           if lto_go.exists():
-              text = lto_go.read_text(errors="ignore")
+              orig = lto_go.read_text(errors="ignore")
               new_text, n = re.subn(
                   r'([ \t]*)if\s+[^\n]*ctx\.Config\(\)\.Eng\(\)[^\n]*\{(\s*\n[ \t]*ltoLdFlags\s*=\s*append\(ltoLdFlags,\s*"-Wl,--lto-O0"\))',
                   r'\1if true { // CI fast-link: --lto-O0 (linker-only, 100% ccache-safe)\2',
-                  text,
+                  orig,
                   count=1,
               )
               if n:
                   lto_go.write_text(new_text)
-                  patched = True
+                  gofmt = pathlib.Path("prebuilts/go/linux-x86/bin/gofmt")
+                  if gofmt.exists() and subprocess.run([str(gofmt), "-e", str(lto_go)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+                      lto_go.write_text(orig)
+                  else:
+                      patched = True
           print(">>> Soong linker-only ThinLTO fast-link (-Wl,--lto-O0) patch applied:", patched)
           PY
 
@@ -490,37 +544,44 @@ jobs:
 
           source build/envsetup.sh
           breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
-          # Re-pin BUILD_HOSTNAME after breakfast so cached Ninja graphs match across passes
+
+          # Override any CCACHE_DIR/CCACHE_MAXSIZE/direct_mode changes made by Evolution X envsetup/breakfast
           export BUILD_HOSTNAME=gh-builder
           export BUILD_USERNAME=android-build
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export CCACHE_DIR="$HOME/evox/.ccache"
+          unset CCACHE_MAXSIZE CCACHE_NODIRECT CCACHE_READONLY
+          export CCACHE_MAXSIZE=28G
+
           rm -rf .repo
           sync
           sudo fstrim -v ~/evox || true
 
-          # Enable SKIP_SOONG_GRAPH=1 only if an earlier pass restored a valid Ninja graph AND build.go patched cleanly
+          # Enable SKIP_SOONG_GRAPH=1 only if an earlier pass restored a valid Ninja graph AND soong/kati patched cleanly
           SKIP_SOONG_GRAPH="0"
-          if [ "$GRAPH_RESTORED" = "true" ] && [ "$BUILD_GO_PATCHED" = "true" ] && ls out/combined-*.ninja >/dev/null 2>&1; then
+          if [ "$GRAPH_RESTORED" = "true" ] && [ "$SOONG_SKIP_PATCHED" = "true" ] && ls out/combined-*.ninja >/dev/null 2>&1; then
             SKIP_SOONG_GRAPH="1"
             echo ">>> [GRAPH CACHE HIT] Skipping soong_build & Kati — jumping straight into Ninja!"
           fi
 
-          # Keep 24GB swapfile safety net until real Ninja starts (auto-shrunk to 8GB once Ninja runs)
+          # 24GB swapfile safety net for soong_build (completely removed once real Ninja is active to free +24GB physical disk)
           sudo fallocate -l 24G /swapfile2
           sudo chmod 600 /swapfile2
           sudo mkswap /swapfile2
           sudo swapon -p 10 /swapfile2
 
-          # Configure CCache: 28G cap prevents eviction, sloppiness caches generated .pb.h/.aidl.h headers, -z resets per-pass stats only
-          export USE_CCACHE=1
-          export CCACHE_EXEC=/usr/bin/ccache
-          export CCACHE_DIR="$HOME/evox/.ccache"
+          # Configure CCache cleanly after breakfast & print active config for log verification
           ccache -M 28G
+          ccache -o read_only=false || true
           ccache -o direct_mode=true || true
           ccache -o compression=true || true
           ccache -o compression_level=3 || true
           ccache -o inode_cache=true || true
           ccache -o sloppiness=include_file_mtime,include_file_ctime,time_macros,pch_defines,locale || true
           ccache -z || true
+          echo ">>> Active CCache config:"
+          ccache -p 2>/dev/null | grep -E 'cache_dir|max_size|direct_mode|sloppiness|read_only' || true
           export JAVA_TOOL_OPTIONS="-Xmx4g"
 
           # Select final make target: fastboot ('droid', skips 15-25m OTA payload compression) vs ota_zip ('evolution')
@@ -564,36 +625,50 @@ jobs:
           trap 'exit 143' TERM INT
           cd ~/evox
           JOBS=$(nproc)
-          SKIP_AFTER_NOTHING=$([ "$BUILD_GO_PATCHED" = "true" ] && echo "1" || echo "0")
+          SKIP_AFTER_NOTHING=$([ "$SOONG_SKIP_PATCHED" = "true" ] && echo "1" || echo "0")
 
           upload_soong_graph() {
-            if [ "$GRAPH_RESTORED" = "true" ] || [ "$BUILD_GO_PATCHED" != "true" ]; then
+            if [ "$GRAPH_RESTORED" = "true" ] || [ "$SOONG_SKIP_PATCHED" != "true" ]; then
               return 0
             fi
             if ! ls out/combined-*.ninja >/dev/null 2>&1; then
               return 0
             fi
+            set +e
             echo ">>> [GRAPH CACHE] Packing out/ Ninja graph into 1800M parts for instant Pass 2+ startup..."
             rm -rf /tmp/soong_graph_out
             mkdir -p /tmp/soong_graph_out
-            tar --use-compress-program="zstd -T0 -3" -cf - out/ | split -b 1800M - /tmp/soong_graph_out/soong-graph.tar.zst.
-            ls -lh /tmp/soong_graph_out/
-            (
+            if tar --use-compress-program="zstd -T0 -3" --exclude='out/.lock' --exclude='out/.ninja_fifo' --exclude='out/soong/.temp' -cf - out/ | split -b 1800M - /tmp/soong_graph_out/soong-graph.tar.zst.; then
+              ls -lh /tmp/soong_graph_out/
               GRAPH_TAG="soong-graph-${RUN_NUM}"
-              gh release delete "$GRAPH_TAG" -R "$REPO_SLUG" --yes --cleanup-tag 2>/dev/null || true
-              sleep 3
-              if gh release create "$GRAPH_TAG" /tmp/soong_graph_out/soong-graph.tar.zst.* \
-                -R "$REPO_SLUG" \
-                --title "Temp Soong/Ninja Graph (Build #${RUN_NUM})" \
-                --notes "Temporary Ninja graph to skip soong_build on Pass 2+. Auto-deleted after ROM upload."; then
+              GRAPH_OK=0
+              for i in 1 2 3; do
+                gh release delete "$GRAPH_TAG" -R "$REPO_SLUG" --yes --cleanup-tag 2>/dev/null || true
+                sleep 3
+                if gh release create "$GRAPH_TAG" /tmp/soong_graph_out/soong-graph.tar.zst.* \
+                  -R "$REPO_SLUG" \
+                  --title "Temp Soong/Ninja Graph (Build #${RUN_NUM})" \
+                  --notes "Temporary Ninja graph to skip soong_build on Pass 2+. Auto-deleted after ROM upload."; then
+                  GRAPH_OK=1
+                  break
+                fi
+                echo ">>> [GRAPH CACHE] Upload attempt $i failed, retrying in 10s..."
+                sleep 10
+              done
+              if [ "$GRAPH_OK" -eq 1 ]; then
                 echo ">>> [GRAPH CACHE] Uploaded $GRAPH_TAG successfully!"
-                OLD_GRAPHS=$(gh api "repos/${REPO_SLUG}/releases?per_page=100" | python3 -c 'import json,sys; keep=sys.argv[1]; print("\n".join(r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("soong-graph-") and r["tag_name"]!=keep))' "$GRAPH_TAG" || true)
+                OLD_GRAPHS=$(gh api "repos/${REPO_SLUG}/releases?per_page=100" | python3 -c 'import json,sys; keep=sys.argv[1]; print("\n".join(r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("soong-graph-") and r["tag_name"]!=keep))' "$GRAPH_TAG" 2>/dev/null || true)
                 for g in $OLD_GRAPHS; do
                   gh release delete "$g" -R "$REPO_SLUG" --yes --cleanup-tag 2>/dev/null || true
                 done
+              else
+                echo ">>> [GRAPH CACHE] WARNING: Failed to upload $GRAPH_TAG after 3 attempts; continuing build normally."
               fi
-              rm -rf /tmp/soong_graph_out
-            ) &
+            else
+              echo ">>> [GRAPH CACHE] WARNING: Failed to archive out/; continuing build normally."
+            fi
+            rm -rf /tmp/soong_graph_out
+            set -e
           }
 
           if [ "$USE_SNIPER" = "1" ]; then
@@ -695,13 +770,13 @@ jobs:
               ELAPSED_COMPILE_MINS=$(( ( $(date +%s) - START_TS ) / 60 ))
               REMAINING_COMPILE_MINS=$(( COMPILE_MINS - ELAPSED_COMPILE_MINS ))
               echo ">>> [SNIPER MODE] C/C++ & bootimage cache complete! Elapsed=${ELAPSED_COMPILE_MINS}m | Remaining=${REMAINING_COMPILE_MINS}m"
-              if [ "$REMAINING_COMPILE_MINS" -lt 165 ]; then
-                echo ">>> [SNIPER MODE] <165m remaining — skipping doomed Step 4 to save cache & launch next pass immediately!"
+              if [ "$REMAINING_COMPILE_MINS" -lt 135 ]; then
+                echo ">>> [SNIPER MODE] <135m remaining — skipping doomed Step 4 to save cache & launch next pass immediately!"
                 touch /tmp/sniper_early_handoff
                 exit 0
               fi
 
-              echo ">>> [SNIPER MODE] Step 4/4: >=165m remaining! Going for full '$BUILD_TARGET' finish in this pass..."
+              echo ">>> [SNIPER MODE] Step 4/4: >=135m remaining! Going for full '$BUILD_TARGET' finish in this pass..."
               SKIP_SOONG_GRAPH="$SKIP_AFTER_NOTHING" ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"$JOBS" "$BUILD_TARGET"
               touch /tmp/build_complete
             else
@@ -712,7 +787,6 @@ jobs:
           else
             if [ "$SKIP_SOONG_GRAPH" = "1" ]; then
               echo ">>> [NORMAL MODE + GRAPH CACHE] Jumping straight into Ninja for '$BUILD_TARGET'..."
-              touch /tmp/soong_done
               GRAPH_TRY_TS=$(date +%s)
               set +e
               SKIP_SOONG_GRAPH=1 ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"$JOBS" "$BUILD_TARGET"
@@ -720,13 +794,12 @@ jobs:
               set -e
               if [ "$GRAPH_RC" -ne 0 ] && [ $(( $(date +%s) - GRAPH_TRY_TS )) -lt 300 ]; then
                 echo ">>> [GRAPH CACHE] Fast-skip exited $GRAPH_RC in <5m; falling back cleanly to full soong_build..."
-                rm -f /tmp/soong_done
                 ./build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"$JOBS" "$BUILD_TARGET"
               elif [ "$GRAPH_RC" -ne 0 ]; then
                 exit "$GRAPH_RC"
               fi
               touch /tmp/build_complete
-            elif [ "$BUILD_GO_PATCHED" = "true" ]; then
+            elif [ "$SOONG_SKIP_PATCHED" = "true" ]; then
               echo ">>> [NORMAL MODE] Step 1/2: Generating Ninja graph via 'm nothing' (caching for Pass 2+)..."
               ./build/soong/soong_ui.bash --make-mode --skip-soong-tests nothing
               touch /tmp/soong_done
@@ -761,31 +834,48 @@ jobs:
 
           echo ">>> Starting compile (target=${BUILD_TARGET}, mode=$([ "$USE_SNIPER" = "1" ] && echo sniper || echo normal), skip_soong=${SKIP_SOONG_GRAPH}, cutoff=${COMPILE_MINS}m)..."
           USE_SNIPER="$USE_SNIPER" BUILD_TARGET="$BUILD_TARGET" COMPILE_MINS="$COMPILE_MINS" START_TS="$START_TS" MIN_CUTOFF_SEC="$MIN_CUTOFF_SEC" \
-            SKIP_SOONG_GRAPH="$SKIP_SOONG_GRAPH" GRAPH_RESTORED="$GRAPH_RESTORED" BUILD_GO_PATCHED="$BUILD_GO_PATCHED" \
+            SKIP_SOONG_GRAPH="$SKIP_SOONG_GRAPH" GRAPH_RESTORED="$GRAPH_RESTORED" SOONG_SKIP_PATCHED="$SOONG_SKIP_PATCHED" \
             REPO_SLUG="$REPO_SLUG" RUN_NUM="$RUN_NUM" GH_TOKEN="$GH_TOKEN" \
             timeout --signal=SIGTERM --kill-after=2m "${COMPILE_MINS}m" bash /tmp/run_compile.sh > /tmp/build.log 2>&1 &
           BUILD_PID=$!
 
-          SWAP_SHRUNK=0
+          SWAP_REMOVED=0
+          CCACHE_RO_TRIGGERED=0
+          LAST_TRIM_TS="$START_TS"
           while kill -0 $BUILD_PID 2>/dev/null; do
             sleep 60
-            # Reclaim +16GB physical disk once soong_build exits and real Ninja (1000+ targets) is running
-            if [ "$SWAP_SHRUNK" -eq 0 ] && ! pgrep -x soong_build >/dev/null && { [ -f /tmp/soong_done ] || tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -qE '\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]{4,}\]'; }; then
-              echo ">>> soong_build finished! Shrinking /swapfile2 (24G -> 8G) to reclaim +16GB disk..."
+
+            # Parse real Ninja progress (1000+ targets; ignores 296 bootstrap & 427 Kati steps)
+            NINJA_MATCH=$(tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -oE '\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]{4,}\]' | tail -n 1 || true)
+
+            # Remove /swapfile2 completely (+24GB disk reclaimed) ONLY once soong_build is gone AND real Ninja is active
+            if [ "$SWAP_REMOVED" -eq 0 ] && ! pgrep -x soong_build >/dev/null && { [ -f /tmp/soong_done ] || [ -n "$NINJA_MATCH" ]; }; then
+              echo ">>> soong_build finished & Ninja active! Removing /swapfile2 (+24GB disk; keeping 36GB zstd ZRAM + OS swap)..."
               if sudo swapoff /swapfile2 2>/dev/null; then
                 sudo rm -f /swapfile2
-                sudo fallocate -l 8G /swapfile2
-                sudo chmod 600 /swapfile2
-                sudo mkswap /swapfile2 >/dev/null
-                sudo swapon -p 10 /swapfile2
-                SWAP_SHRUNK=1
-                echo ">>> Disk reclaimed! Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')"
+                SWAP_REMOVED=1
+                sudo fstrim ~/evox 2>/dev/null || true
+                LAST_TRIM_TS=$(date +%s)
+                echo ">>> +24GB disk reclaimed! Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')"
               fi
             fi
 
-            # Zero-overhead progress bar (ignores 296 bootstrap & 427 Kati steps; tracks build.ninja & 1000+ target Ninja)
+            # Dynamic low-disk guard: if <8GB free during normal ROM build, flip ccache read-only (still serves 100% of hits) & trim
+            ROOT_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
+            if [ "$SWAP_REMOVED" -eq 1 ] && [ "${ROOT_FREE_MB:-99999}" -lt 8000 ]; then
+              if [ "$CCACHE_RO_TRIGGERED" -eq 0 ] && [ "$USE_SNIPER" != "1" ]; then
+                echo ">>> [DISK GUARD] Physical disk <8GB (${ROOT_FREE_MB}MB). Switching ccache to read_only=true to protect ROM finish..."
+                ccache -d ~/evox/.ccache -o read_only=true || true
+                CCACHE_RO_TRIGGERED=1
+              fi
+              CUR_TS=$(date +%s)
+              if [ $(( CUR_TS - LAST_TRIM_TS )) -ge 900 ]; then
+                sudo fstrim ~/evox 2>/dev/null || true
+                LAST_TRIM_TS="$CUR_TS"
+              fi
+            fi
+
             PROG_LINE=""
-            NINJA_MATCH=$(tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -oE '\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]{4,}\]' | tail -n 1 || true)
             if [ -n "$NINJA_MATCH" ]; then
               N_CUR=$(echo "$NINJA_MATCH" | sed -E 's/.*[[:space:]]([0-9]+)\/([0-9]+)\]/\1/')
               N_TOT=$(echo "$NINJA_MATCH" | sed -E 's/.*[[:space:]]([0-9]+)\/([0-9]+)\]/\2/')
@@ -961,7 +1051,7 @@ jobs:
           CCACHE_BEFORE="${CCACHE_BEFORE:-0}"
           NEW_CACHE_FILES=999
           if [ -f /tmp/compile_start_marker ]; then
-            NEW_CACHE_FILES=$(find ~/evox/.ccache -type f ! -name 'stats' ! -name '*.lock' -newer /tmp/compile_start_marker 2>/dev/null | wc -l || echo 999)
+            NEW_CACHE_FILES=$(find ~/evox/.ccache -type f ! -name 'stats' ! -name '*.lock' ! -name 'ccache.conf' -newer /tmp/compile_start_marker 2>/dev/null | wc -l || echo 999)
           fi
 
           if [ "$CCACHE_MB" -lt 100 ]; then
@@ -976,6 +1066,9 @@ jobs:
             echo ">>> Build failed before adding significant cache (${CCACHE_BEFORE}MB -> ${CCACHE_MB}MB); skipping re-upload."
             exit 0
           fi
+
+          # Ensure archived ccache.conf is never left in read_only=true mode
+          ccache -d ~/evox/.ccache -o read_only=false || true
 
           find ~/evox -mindepth 1 -maxdepth 1 ! -name '.ccache' -exec rm -rf {} +
           sync
