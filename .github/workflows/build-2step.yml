@@ -199,8 +199,11 @@ jobs:
 
             # Check for cached Ninja graph from an earlier pass of this exact workflow run
             GRAPH_TAG="soong-graph-${{ github.run_number }}"
-            if gh release download "$GRAPH_TAG" -R "${{ github.repository }}" -p "soong-graph.tar.zst" -D /tmp 2>/dev/null; then
-              echo ">>> [BG-GRAPH] Downloaded same-run Ninja graph ($GRAPH_TAG) — Pass can skip soong_build!"
+            if gh release download "$GRAPH_TAG" -R "${{ github.repository }}" -p "soong-graph.tar.zst" -D /tmp 2>/dev/null || true; then
+              if [ -f /tmp/soong-graph.tar.zst ]; then
+                mv /tmp/soong-graph.tar.zst /tmp/soong_graph.tar.zst
+                echo ">>> [BG-GRAPH] Downloaded same-run Ninja graph ($GRAPH_TAG) — Pass can skip soong_build!"
+              fi
             fi
             echo ">>> [BG-CACHE] Background downloads finished!"
           ) > /tmp/ccache_dl.log 2>&1 &
@@ -265,6 +268,7 @@ jobs:
           USE_D8: ${{ inputs.use_d8 != false && 'true' || 'false' }}
           JOB_START_TS: ${{ steps.check.outputs.job_start_ts }}
           GRAPH_RESTORED: ${{ steps.sync.outputs.graph_restored }}
+          MATRIX_PASS: ${{ matrix.pass }}
           REPO_SLUG: ${{ github.repository }}
           RUN_NUM: ${{ github.run_number }}
         run: |
@@ -343,11 +347,8 @@ jobs:
                   out = []
                   for line in lines:
                       out.append(line)
-                      stripped = line.strip()
-                      if not patched and stripped in (
-                          "invocationEnv := make(map[string]string)",
-                          "invocationEnv := map[string]string{}",
-                      ):
+                      s = line.strip()
+                      if not patched and "invocationEnv" in s and (":=" in s or "make(map[string]string" in s or "map[string]string{" in s):
                           indent = line[:len(line) - len(line.lstrip())]
                           out.append(f'{indent}invocationEnv["GOMEMLIMIT"] = "15GiB"\n')
                           out.append(f'{indent}invocationEnv["GOGC"] = "50"\n')
@@ -372,12 +373,12 @@ jobs:
 
           new_text, n1 = re.subn(
               r'(if\s+what\s*&\s*BuildSoong\s*!=\s*0)\s*\{',
-              r'if v, _ := config.Environment().Get("SKIP_SOONG_GRAPH"); v != "1" && (what&BuildSoong != 0) {',
+              r'if v, _ := config.Environment().Get("SKIP_SOONG_GRAPH"); v != "1" && (\1) {',
               text,
           )
           new_text, n2 = re.subn(
               r'(if\s+what\s*&\s*BuildKati\s*!=\s*0)\s*\{',
-              r'if v, _ := config.Environment().Get("SKIP_SOONG_GRAPH"); v != "1" && (what&BuildKati != 0) {',
+              r'if v, _ := config.Environment().Get("SKIP_SOONG_GRAPH"); v != "1" && (\1) {',
               new_text,
           )
           if n1 > 0 and n2 > 0:
@@ -506,7 +507,7 @@ jobs:
           CCACHE_BEFORE="${CCACHE_BEFORE:-0}"
 
           # Dynamic cutoff reserves: 20m if Sniper cache-fill pass, 16m on normal ROM build passes
-          if [ "$PASS1_MODE" = "sniper" ] && [ "${{ matrix.pass }}" = "1" ]; then
+          if [ "$PASS1_MODE" = "sniper" ] && [ "$MATRIX_PASS" = "1" ]; then
             POST_RESERVE_MINS=20
             USE_SNIPER="1"
           else
@@ -521,7 +522,7 @@ jobs:
             COMPILE_MINS=240
           fi
           MIN_CUTOFF_SEC=$(( (COMPILE_MINS - 3) * 60 ))
-          echo ">>> Dynamic Timer: Pass=${{ matrix.pass }} | Setup=${ELAPSED_SETUP_MINS}m | Reserve=${POST_RESERVE_MINS}m | Compile=${COMPILE_MINS}m | Target=${BUILD_TARGET} | Sniper=${USE_SNIPER} | SkipSoong=${SKIP_SOONG_GRAPH} | CacheBefore=${CCACHE_BEFORE}MB"
+          echo ">>> Dynamic Timer: Pass=${MATRIX_PASS} | Setup=${ELAPSED_SETUP_MINS}m | Reserve=${POST_RESERVE_MINS}m | Compile=${COMPILE_MINS}m | Target=${BUILD_TARGET} | Sniper=${USE_SNIPER} | SkipSoong=${SKIP_SOONG_GRAPH} | CacheBefore=${CCACHE_BEFORE}MB"
 
           echo "ccache_before=${CCACHE_BEFORE}" >> "$GITHUB_OUTPUT"
           echo "compile_started=true" >> "$GITHUB_OUTPUT"
@@ -722,7 +723,7 @@ jobs:
           while kill -0 $BUILD_PID 2>/dev/null; do
             sleep 60
             # Reclaim +16GB physical disk & relax swappiness once soong_build exits
-            if [ "$SWAP_SHRUNK" -eq 0 ] && ! pgrep -x soong_build >/dev/null && { [ -f /tmp/soong_done ] || tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -qE '\[[[:space:]]*[0-9]+% [0-9]+/[0-9]{5,}\]'; }; then
+            if [ "$SWAP_SHRUNK" -eq 0 ] && ! pgrep -x soong_build >/dev/null && { [ -f /tmp/soong_done ] || tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -qE '\[[[:space:]]*[0-9]+% [0-9]+/[0-9]{5,}\]'; }; then
               echo ">>> soong_build finished! Shrinking /swapfile2 (24G -> 8G) to reclaim +16GB disk..."
               sudo sysctl -w vm.swappiness=100 >/dev/null 2>&1 || true
               if sudo swapoff /swapfile2 2>/dev/null; then
@@ -738,7 +739,7 @@ jobs:
 
             # Zero-overhead progress bar (230,000 / 2.3L baseline for Soong build.ninja & Ninja)
             PROG_LINE=""
-            NINJA_MATCH=$(tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -oE '\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]+\]' | tail -n 1 || true)
+            NINJA_MATCH=$(tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -oE '\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]+\]' | tail -n 1 || true)
             if [ -n "$NINJA_MATCH" ]; then
               N_CUR=$(echo "$NINJA_MATCH" | sed -E 's/.*[[:space:]]([0-9]+)\/([0-9]+)\]/\1/')
               N_TOT=$(echo "$NINJA_MATCH" | sed -E 's/.*[[:space:]]([0-9]+)\/([0-9]+)\]/\2/')
@@ -756,7 +757,7 @@ jobs:
             fi
 
             echo "=== $(date +%H:%M:%S) | RAM: $(free -h | awk '/Mem:/{print $3"/"$2}') | Swap: $(free -h | awk '/Swap:/{print $3"/"$2}') | Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')${PROG_LINE} ==="
-            tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | tail -n 3 || true
+            tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | tail -n 3 || true
           done
 
           set +e
@@ -778,7 +779,7 @@ jobs:
             echo ">>> Safe ${COMPILE_MINS}m cutoff reached. Saving ccache for next pass..."
           else
             echo "=== BUILD FAILED (exit $BUILD_STATUS) - LAST 80 LINES ==="
-            tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | tail -n 80
+            tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | tail -n 80
             exit $BUILD_STATUS
           fi
 
