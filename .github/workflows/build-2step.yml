@@ -67,8 +67,8 @@ jobs:
           SCORE=${SCORE:-0}
           STEAL=${STEAL:-0}
           echo ">>> [VM PROBE] Pass ${{ matrix.pass }} | CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL}% | SHA512-16k: ${SCORE} kB/s"
-          if [ "$STEAL" -ge 10 ] || { [ "$SCORE" -gt 0 ] && [ "$SCORE" -lt 1300000 ]; }; then
-            echo ">>> [VM GRADE] [DUD-WARNING] Slower/throttled VM detected!"
+          if [ "$STEAL" -ge 10 ] || { [ "$SCORE" -gt 0 ] && [ "$SCORE" -lt 1850000 ]; }; then
+            echo ">>> [VM GRADE] [DUD-WARNING] Slower/throttled VM detected (<1.85M kB/s)!"
             if [ "$AUTO_ABORT_DUD" = "true" ]; then
               echo ">>> auto_abort_dud=true: Aborting slow VM immediately."
               exit 1
@@ -229,6 +229,7 @@ jobs:
           else
             echo "cache_restored=false" >> "$GITHUB_OUTPUT"
           fi
+          ccache -d ~/evox/.ccache -M 28G || true
           ccache -d ~/evox/.ccache -s || true
           df -h / ~/evox
 
@@ -391,14 +392,15 @@ jobs:
           sudo mkswap /swapfile2
           sudo swapon -p 10 /swapfile2
 
-          # Configure CCache inside Btrfs workspace (keeps default compiler_check=content so 100% of existing cache hits)
+          # Configure CCache inside Btrfs workspace (28G cap prevents eviction thrashing; zero stats for clean per-pass hit rate)
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_DIR="$HOME/evox/.ccache"
-          ccache -M 22G
+          ccache -M 28G
           ccache -o compression=true || true
-          ccache -o compression_level=1 || true
+          ccache -o compression_level=3 || true
           ccache -o inode_cache=true || true
+          ccache -z || true
           export JAVA_TOOL_OPTIONS="-Xmx4g"
 
           # Select final make target: fastboot ('droid', skips 15-25m OTA payload compression) vs ota_zip ('evolution')
@@ -408,9 +410,9 @@ jobs:
             BUILD_TARGET="evolution"
           fi
 
-          # Dynamic cutoff reserves: 18m on Pass 1 (cache save), 16m on Pass 2/3 (ROM upload first, cache if time allows)
+          # Dynamic cutoff reserves: 20m on Pass 1 (larger cache save), 16m on Pass 2/3 (ROM upload first, cache if time allows)
           if [ "${{ matrix.pass }}" = "1" ]; then
-            POST_RESERVE_MINS=18
+            POST_RESERVE_MINS=20
             USE_SNIPER=$([ "$PASS1_MODE" = "sniper" ] && echo "1" || echo "0")
           else
             POST_RESERVE_MINS=16
