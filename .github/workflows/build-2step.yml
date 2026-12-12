@@ -134,7 +134,6 @@ jobs:
           if [ "$PASS1_MODE" = "sniper" ] && [ "$STAGE1_DONE" != "1" ] && [ "$CUR_PASS" -lt "$MAX_PASS" ]; then
             ACTIVE_STAGE="sniper"
             REQ_SCORE="$SNIPER_MIN_VM_SCORE"
-            # Stage 1 safety net only on very late passes if user requested >2.0M
             if [ "$CUR_PASS" -ge $((MAX_PASS - 2)) ] && [ "$CUR_PASS" -lt "$MAX_PASS" ] && [ "$REQ_SCORE" -gt 2000000 ]; then
               REQ_SCORE=2000000
             fi
@@ -307,7 +306,7 @@ jobs:
             || sudo mount -o loop,compress-force=zstd:3,relatime /btrfs_build.img ~/evox
           sudo chown -R $USER:$USER ~/evox
 
-          # Compile fast multi-threaded C *R depfile scanner (extracts exact out/.../*.o targets from zstd-compressed ccache *R files with O_NOATIME)
+          # Compile fast multi-threaded C *R depfile scanner (extracts exact out/.../*.o targets from ccache *R files with O_NOATIME)
           cat <<'CEOF' > /tmp/ccache_obj_scanner.c
           #define _GNU_SOURCE
           #include <dirent.h>
@@ -370,33 +369,31 @@ jobs:
               closedir(d);
           }
 
-          static void scan_buf(const unsigned char *buf, size_t len, FILE *tfp, char *last_match) {
+          static void scan_buf(const unsigned char *buf, size_t len, FILE *tfp, char *last_match, size_t *last_len) {
               const unsigned char *p = buf;
               const unsigned char *end = buf + len;
               while (p + 3 <= end) {
                   const unsigned char *hit = (const unsigned char *)memmem(p, (size_t)(end - p), ".o:", 3);
                   if (!hit) break;
-                  if (hit + 3 < end) {
-                      unsigned char nxt = hit[3];
-                      if (nxt == ' ' || nxt == '\t' || nxt == '\n' || nxt == '\r' || nxt == '\\') {
-                          const unsigned char *s = hit;
-                          size_t back = 0;
-                          while (s > buf && back < 512 && is_path_char(s[-1])) {
-                              s--;
-                              back++;
-                          }
-                          if ((size_t)(hit - s) >= 6 && memcmp(s, "./out/", 6) == 0) {
-                              s += 2;
-                          }
-                          if ((size_t)(hit - s) >= 5 && memcmp(s, "out/", 4) == 0) {
-                              size_t mlen = (size_t)((hit + 2) - s);
-                              if (mlen >= 7 && mlen < 512) {
-                                  if (memcmp(last_match, s, mlen) != 0 || last_match[mlen] != '\0') {
-                                      memcpy(last_match, s, mlen);
-                                      last_match[mlen] = '\0';
-                                      fwrite(s, 1, mlen, tfp);
-                                      fputc('\n', tfp);
-                                  }
+                  if (hit + 3 == end || hit[3] == ' ' || hit[3] == '\t' || hit[3] == '\n' || hit[3] == '\r' || hit[3] == '\\') {
+                      const unsigned char *s = hit;
+                      size_t back = 0;
+                      while (s > buf && back < 512 && is_path_char(s[-1])) {
+                          s--;
+                          back++;
+                      }
+                      /* Binary length header right before embedded .d file can end in an ASCII path char (e.g. 0x39='9').
+                         Search inside [s, hit] for "out/" with <=8 prefix bytes (uint64 length) or preceding '/'. */
+                      const unsigned char *q = (const unsigned char *)memmem(s, (size_t)(hit - s), "out/", 4);
+                      if (q != NULL && ((size_t)(q - s) <= 8 || (q > s && q[-1] == '/'))) {
+                          size_t mlen = (size_t)((hit + 2) - q);
+                          if (mlen >= 7 && mlen < 512) {
+                              if (*last_len != mlen || memcmp(last_match, q, mlen) != 0) {
+                                  memcpy(last_match, q, mlen);
+                                  last_match[mlen] = '\0';
+                                  *last_len = mlen;
+                                  fwrite(q, 1, mlen, tfp);
+                                  fputc('\n', tfp);
                               }
                           }
                       }
@@ -437,21 +434,22 @@ jobs:
                   if (fd < 0 && errno == EPERM) fd = open(g_paths[idx], O_RDONLY);
                   if (fd < 0) continue;
 
-                  last_match[0] = '\0';
+                  size_t last_len = 0;
                   ssize_t n = read(fd, inbuf, IN_SZ);
-                  if (n <= 4) {
+                  if (n <= 8) {
                       close(fd);
                       continue;
                   }
 
-                  size_t search_lim = (size_t)n < 512 ? (size_t)n : 512;
-                  const unsigned char *m = (const unsigned char *)memmem(inbuf, search_lim, zmagic, 4);
+                  size_t search_lim = (size_t)n < 4096 ? (size_t)n : 4096;
+                  const unsigned char *m = (const unsigned char *)memmem(inbuf + 4, search_lim - 4, zmagic, 4);
                   size_t carry = 0;
 
                   if (m != NULL) {
                       ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
                       size_t off = (size_t)(m - inbuf);
                       int done = 0;
+                      int any_out = 0;
                       while (!done) {
                           ZSTD_inBuffer in = {inbuf + off, (size_t)n - off, 0};
                           while (in.pos < in.size) {
@@ -460,11 +458,23 @@ jobs:
                               size_t prev_out = out.pos;
                               size_t ret = ZSTD_decompressStream(dctx, &out, &in);
                               if (ZSTD_isError(ret)) {
+                                  if (!any_out && off + 4 < search_lim) {
+                                      const unsigned char *m2 = (const unsigned char *)memmem(inbuf + off + 1, search_lim - (off + 1), zmagic, 4);
+                                      if (m2 != NULL) {
+                                          ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
+                                          off = (size_t)(m2 - inbuf);
+                                          in.src = inbuf + off;
+                                          in.size = (size_t)n - off;
+                                          in.pos = 0;
+                                          continue;
+                                      }
+                                  }
                                   done = 1;
                                   break;
                               }
                               if (out.pos > carry) {
-                                  scan_buf(outbuf, out.pos, tfp, last_match);
+                                  any_out = 1;
+                                  scan_buf(outbuf, out.pos, tfp, last_match, &last_len);
                                   size_t keep = out.pos > OVERLAP ? OVERLAP : out.pos;
                                   memmove(outbuf, outbuf + out.pos - keep, keep);
                                   carry = keep;
@@ -483,7 +493,7 @@ jobs:
                       while (n > 0) {
                           memcpy(outbuf + carry, inbuf, (size_t)n);
                           size_t total = carry + (size_t)n;
-                          scan_buf(outbuf, total, tfp, last_match);
+                          scan_buf(outbuf, total, tfp, last_match, &last_len);
                           size_t keep = total > OVERLAP ? OVERLAP : total;
                           memmove(outbuf, outbuf + total - keep, keep);
                           carry = keep;
@@ -525,10 +535,10 @@ jobs:
           sudo gcc -O3 -Wall -pthread /tmp/ccache_obj_scanner.c -lzstd -o /usr/local/bin/ccache_obj_scanner
           rm -f /tmp/ccache_obj_scanner.c
 
-          # Minute-2 Self-Test Suite (1: CCache flags, 2: *R zstd:15 scanner end-to-end, 3: Btrfs relatime pruning)
+          # Minute-2 Self-Test Suite (1: CCache flags + *R zstd:15 scanner on both 57-byte & multi-line Soong depfiles, 2: Btrfs relatime pruning)
           SELF_ROOT="/tmp/ci_selftest"
           rm -rf "$SELF_ROOT" /tmp/ccache_scan_t*.txt
-          mkdir -p "$SELF_ROOT/.ccache" "$SELF_ROOT/out/selftest"
+          mkdir -p "$SELF_ROOT/.ccache" "$SELF_ROOT/out/selftest" "$SELF_ROOT/out/soong/.intermediates/selftest/obj"
           ccache -d "$SELF_ROOT/.ccache" -M 50G
           ccache -d "$SELF_ROOT/.ccache" -c
           ccache -d "$SELF_ROOT/.ccache" -o read_only=false
@@ -541,14 +551,21 @@ jobs:
           ccache -d "$SELF_ROOT/.ccache" -o sloppiness=include_file_mtime,include_file_ctime,time_macros,pch_defines,locale
           ccache -d "$SELF_ROOT/.ccache" -z
           printf 'int probe(void) { return 42; }\n' > "$SELF_ROOT/probe.c"
+          printf '#define PROBE_VAL 7\n' > "$SELF_ROOT/probe.h"
+          printf '#include "probe.h"\nint probe2(void) { return PROBE_VAL; }\n' > "$SELF_ROOT/probe2.c"
           (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache gcc -MD -MF out/selftest/probe.o.d -c probe.c -o out/selftest/probe.o)
+          (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache gcc -MD -MF out/soong/.intermediates/selftest/obj/probe2.o.d -c probe2.c -o out/soong/.intermediates/selftest/obj/probe2.o)
           /usr/local/bin/ccache_obj_scanner "$SELF_ROOT/.ccache" 2
-          if ! grep -qx 'out/selftest/probe.o' /tmp/ccache_scan_t*.txt 2>/dev/null; then
-            echo ">>> ERROR: *R scanner self-test failed to extract out/selftest/probe.o!"
+          if ! grep -qx 'out/selftest/probe.o' /tmp/ccache_scan_t*.txt 2>/dev/null \
+            || ! grep -qx 'out/soong/.intermediates/selftest/obj/probe2.o' /tmp/ccache_scan_t*.txt 2>/dev/null; then
+            echo ">>> ERROR: *R scanner self-test failed! Scanner output:"
+            cat /tmp/ccache_scan_t*.txt 2>/dev/null || true
+            echo ">>> Depfiles generated by gcc:"
+            cat "$SELF_ROOT/out/selftest/probe.o.d" "$SELF_ROOT/out/soong/.intermediates/selftest/obj/probe2.o.d" 2>/dev/null || true
             exit 1
           fi
           rm -rf "$SELF_ROOT" /tmp/ccache_scan_t*.txt
-          echo ">>> [SELF-TEST 1/2] CCache flags + zstd:15 *R scanner PASSED!"
+          echo ">>> [SELF-TEST 1/2] CCache flags + zstd:15 *R scanner (2/2 targets) PASSED!"
 
           RT_DIR="$HOME/evox/.relatime_selftest"
           rm -rf "$RT_DIR" /tmp/rt_src /tmp/rt_test.tar /tmp/rt_marker
@@ -1150,13 +1167,13 @@ jobs:
           ccache -p 2>/dev/null | grep -E 'cache_dir|max_size|direct_mode|sloppiness|read_only|compression_level|disable|stats' || true
           export JAVA_TOOL_OPTIONS="-Xmx4g"
 
-          # Extended compile budget on Final ROM pass (read_only skips 18-20m cache upload -> +15-17m extra compile time!)
+          # Extended compile budget on Final ROM pass (read_only skips 20-25m cache upload -> +15-17m extra compile time!)
           if [ "$USE_SNIPER" = "1" ]; then
-            POST_RESERVE_MINS=28
+            POST_RESERVE_MINS=30
           elif [ "$CCACHE_RO_MODE" -eq 1 ]; then
             POST_RESERVE_MINS=9
           else
-            POST_RESERVE_MINS=26
+            POST_RESERVE_MINS=28
           fi
 
           NOW_TS=$(date +%s)
@@ -1748,10 +1765,17 @@ jobs:
 
           mark_stage1_done_if_needed() {
             if [ "$USE_SNIPER_STEP" = "true" ]; then
-              gh release create "sniper-done-${{ github.run_number }}" \
-                -R "${{ github.repository }}" \
-                --title "Stage 1 Sniper Complete (Build #${{ github.run_number }})" \
-                --notes "Marker indicating Stage 1 Sniper finished with no new cache upload needed; triggers Stage 2 (Strict S-Tier ROM build)." 2>/dev/null || true
+              for m_try in 1 2 3; do
+                gh release delete "sniper-done-${{ github.run_number }}" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+                sleep 3
+                if gh release create "sniper-done-${{ github.run_number }}" \
+                  -R "${{ github.repository }}" \
+                  --title "Stage 1 Sniper Complete (Build #${{ github.run_number }})" \
+                  --notes "Marker indicating Stage 1 Sniper finished with no new cache upload needed; triggers Stage 2 (Strict S-Tier ROM build)."; then
+                  break
+                fi
+                sleep 5
+              done
             fi
           }
 
