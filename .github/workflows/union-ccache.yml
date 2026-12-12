@@ -6,12 +6,13 @@ on:
       secondary_repo:
         description: "Secondary public repo to union into this repo's cache (leave same as this repo to recompress only)"
         type: string
-        default: "sambhav2358/evox-lemonades-builder"
+        default: "sambhav2358/evox-lemondes-builder"
       max_size_gb:
         description: "Final CCache max size cap in GB after union & recompression"
         type: choice
         default: "40"
         options:
+          - "45"
           - "40"
           - "36"
           - "33"
@@ -118,7 +119,7 @@ jobs:
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
-      - name: Safe Disk Prep & Install Tools
+      - name: Safe Disk Prep, Install Tools & Verify CCache Flags
         if: steps.check.outputs.skip != 'true'
         run: |
           set -eo pipefail
@@ -176,6 +177,23 @@ jobs:
           if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
             sudo tune2fs -m 1 "$ROOT_DEV" 2>/dev/null || true
           fi
+
+          # Upfront 1-second self-test of every ccache option used in Step 4
+          TEST_DIR="/tmp/ccache_selftest"
+          rm -rf "$TEST_DIR" && mkdir -p "$TEST_DIR"
+          ccache -d "$TEST_DIR" -M 40G
+          ccache -d "$TEST_DIR" -c
+          ccache -d "$TEST_DIR" -o read_only=false
+          ccache -d "$TEST_DIR" -o disable=false
+          ccache -d "$TEST_DIR" -o stats=true
+          ccache -d "$TEST_DIR" -o compression=true
+          ccache -d "$TEST_DIR" -o compression_level=7
+          ccache -d "$TEST_DIR" -o direct_mode=true
+          ccache -d "$TEST_DIR" -o inode_cache=true
+          ccache -d "$TEST_DIR" -o sloppiness=include_file_mtime,include_file_ctime,time_macros,pch_defines,locale
+          ccache -d "$TEST_DIR" -z
+          rm -rf "$TEST_DIR"
+          echo ">>> CCache option self-test PASSED."
 
           ccache --version
           gh --version
@@ -448,15 +466,13 @@ jobs:
           echo ">>> [POST-RECOMPRESS] Size: ${POST_RECOMP_MB} MB (saved ${SAVED_MB} MB / ${SAVED_PCT}%)"
 
           # ------------------------------------------------------------------
-          # 4. Enforce Final Max Size Cap (limit_multiple=0.98 prevents 80% over-trim) & Normalize Config
+          # 4. Enforce Final Max Size Cap & Normalize Config
           # ------------------------------------------------------------------
-          echo ">>> [4/5] Rebuilding bucket stats & enforcing ${MAX_SIZE_GB}G cap (limit_multiple=0.98)..."
+          echo ">>> [4/5] Rebuilding bucket stats & enforcing ${MAX_SIZE_GB}G cap..."
           ccache -d "$MERGED_DIR" -M "${MAX_SIZE_GB}G"
-          ccache -d "$MERGED_DIR" -o limit_multiple=0.98
           ccache -d "$MERGED_DIR" -c
 
           # Restore fast runtime config for future compile passes (level-19 files still decompress at full speed)
-          ccache -d "$MERGED_DIR" -o limit_multiple=0.90
           ccache -d "$MERGED_DIR" -o read_only=false
           ccache -d "$MERGED_DIR" -o disable=false
           ccache -d "$MERGED_DIR" -o stats=true
