@@ -1,0 +1,458 @@
+name: Union & Max-Compress CCache (Standalone)
+
+on:
+  workflow_dispatch:
+    inputs:
+      secondary_repo:
+        description: "Secondary public repo to union into this repo's cache (leave same as this repo to recompress only)"
+        type: string
+        default: "sambhav2358/evox-lemonades-builder"
+      max_size_gb:
+        description: "Final CCache max size cap in GB after union & recompression"
+        type: choice
+        default: "36"
+        options:
+          - "36"
+          - "33"
+          - "40"
+          - "28"
+      recompress_level:
+        description: "Zstd recompression level (19 = max standard zstd compression, 15 = near-max & faster, 0 = skip)"
+        type: choice
+        default: "19"
+        options:
+          - "19"
+          - "15"
+          - "12"
+          - "9"
+          - "0"
+      prune_old_releases:
+        description: "Delete older ccache-store* releases in this repo after atomic upload succeeds"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  union:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Record Start Time, Safe Disk Prep & Install Tools
+        id: prep
+        run: |
+          set -eo pipefail
+          echo "job_start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+          sudo systemctl stop docker docker.socket containerd mysql postgresql mongod redis-server nginx apache2 2>/dev/null || true
+          for d in \
+            /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/* /usr/local/share/boost /usr/local/share/chromium \
+            /usr/share/swift /usr/local/share/swift /usr/local/share/codeql \
+            /usr/local/julia* /var/lib/docker /var/lib/containerd /opt/az \
+            /usr/share/miniconda /usr/local/share/powershell /usr/local/aws* \
+            /usr/local/share/vcpkg /usr/lib/google-cloud-sdk /usr/lib/jvm \
+            /opt/google /opt/microsoft /opt/pipx /opt/mssql-tools* \
+            /usr/lib/firefox /usr/lib/mono /usr/share/gradle* /usr/share/apache-maven* \
+            /usr/share/ant /usr/share/kotlinc /usr/share/sbt /usr/share/ri \
+            /usr/local/lib/node_modules /usr/local/go /usr/local/graalvm* \
+            /usr/local/share/chromedriver* /usr/local/share/edge_driver \
+            /usr/local/share/gecko_driver /usr/local/share/phantomjs* \
+            /usr/share/mysql /var/lib/mysql /usr/lib/postgresql /var/lib/postgresql \
+            /var/lib/mongodb /usr/share/rust* /usr/src/linux-headers-* /usr/lib/firmware \
+            /home/runner/.rustup /home/runner/.cargo /root/.rustup /root/.cargo; do
+            (sudo rm -rf "$d" 2>/dev/null || true) &
+          done
+          wait
+
+          for f in /etc/apt/sources.list.d/*; do
+            [ -f "$f" ] || continue
+            if ! grep -qi "ubuntu\.com" "$f" 2>/dev/null; then
+              sudo rm -f "$f"
+            fi
+          done
+
+          APT_PKGS="ccache eatmydata zstd curl"
+          if ! command -v gh >/dev/null 2>&1; then
+            APT_PKGS="gh $APT_PKGS"
+          fi
+          for i in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=5 update \
+              && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends $APT_PKGS; then
+              break
+            fi
+            sleep 10
+          done
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+
+          ROOT_DEV=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+          if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
+            sudo tune2fs -m 1 "$ROOT_DEV" 2>/dev/null || true
+          fi
+
+          ccache --version
+          gh --version
+          lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/, "", $2); print ">>> CPU:", $2; exit}'
+          df -h /
+
+      - name: Download, Union, Max-Compress & Atomically Upload Merged CCache
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_SLUG: ${{ github.repository }}
+          SECONDARY_REPO: ${{ inputs.secondary_repo }}
+          MAX_SIZE_GB: ${{ inputs.max_size_gb || '36' }}
+          RECOMPRESS_LEVEL: ${{ inputs.recompress_level || '19' }}
+          PRUNE_OLD: ${{ inputs.prune_old_releases != false && 'true' || 'false' }}
+          JOB_START_TS: ${{ steps.prep.outputs.job_start_ts }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          set -eo pipefail
+          export LC_ALL=C
+
+          MERGED_ROOT="/tmp/merged_ccache"
+          MERGED_DIR="${MERGED_ROOT}/.ccache"
+          rm -rf "$MERGED_ROOT" /tmp/primary_dl /tmp/secondary_dl /tmp/ccache_out
+          mkdir -p "$MERGED_ROOT"
+
+          # ------------------------------------------------------------------
+          # 1. Download & Stream-Extract Primary Repo Cache
+          # ------------------------------------------------------------------
+          echo ">>> [1/5] Finding latest ccache-store* release in primary repo (${REPO_SLUG})..."
+          PRIMARY_RELS=$(gh api "repos/${REPO_SLUG}/releases?per_page=100")
+          PRIMARY_TAG=$(printf '%s' "$PRIMARY_RELS" | python3 -c '
+          import json, sys
+          rels = [
+              (r.get("published_at") or r.get("created_at") or "", r["tag_name"])
+              for r in json.load(sys.stdin)
+              if r.get("tag_name", "").startswith("ccache-store")
+              and not r.get("draft")
+              and any(a.get("name", "").startswith("ccache.tar.zst.") for a in r.get("assets", []))
+          ]
+          rels.sort(reverse=True)
+          print(rels[0][1] if rels else "")
+          ')
+
+          if [ -z "$PRIMARY_TAG" ]; then
+            echo ">>> ERROR: No ccache-store* release found in ${REPO_SLUG}."
+            exit 1
+          fi
+          echo ">>> Primary cache tag: ${PRIMARY_TAG}"
+
+          DL_OK=0
+          for i in 1 2 3; do
+            rm -rf /tmp/primary_dl
+            mkdir -p /tmp/primary_dl
+            if gh release download "$PRIMARY_TAG" -R "$REPO_SLUG" -p "ccache.tar.zst.*" -D /tmp/primary_dl; then
+              DL_OK=1
+              break
+            fi
+            echo ">>> Primary download attempt $i failed; retrying in 15s..."
+            sleep 15
+          done
+          if [ "$DL_OK" -ne 1 ]; then
+            echo ">>> ERROR: Failed to download primary cache ${PRIMARY_TAG}."
+            exit 1
+          fi
+
+          echo ">>> Stream-extracting primary cache into ${MERGED_DIR}..."
+          (
+            export LC_ALL=C
+            for part in /tmp/primary_dl/ccache.tar.zst.*; do
+              [ -f "$part" ] || continue
+              cat "$part"
+              rm -f "$part"
+            done
+          ) | eatmydata tar --use-compress-program="zstd -d" -xf - -C "$MERGED_ROOT"
+          rm -rf /tmp/primary_dl
+
+          if [ ! -d "$MERGED_DIR" ]; then
+            echo ">>> ERROR: Expected ${MERGED_DIR} after primary extraction!"
+            exit 1
+          fi
+          rm -rf "${MERGED_DIR}/tmp"
+          find "$MERGED_DIR" -name '*.lock' -delete 2>/dev/null || true
+
+          PRIMARY_FILES=$(find "$MERGED_DIR" -mindepth 2 -type f ! -name 'stats' ! -name '*.lock' ! -name 'ccache.conf' | wc -l)
+          PRIMARY_MB=$(du -sm "$MERGED_DIR" | awk '{print $1}')
+          echo ">>> [PRIMARY] Files: ${PRIMARY_FILES} | Size: ${PRIMARY_MB} MB | Disk Free: $(df -h / | awk 'NR==2{print $4}')"
+
+          # ------------------------------------------------------------------
+          # 2. Download & Union-Extract Secondary Repo Cache (--skip-old-files)
+          # ------------------------------------------------------------------
+          SECONDARY_TAG="none"
+          if [ -n "$SECONDARY_REPO" ] && [ "$SECONDARY_REPO" != "$REPO_SLUG" ]; then
+            echo ">>> [2/5] Finding latest ccache-store* release in secondary repo (${SECONDARY_REPO})..."
+            SEC_JSON=$(curl -fsSL --retry 2 --retry-delay 5 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${SECONDARY_REPO}/releases?per_page=30" 2>/dev/null \
+              || curl -fsSL --retry 3 --retry-delay 10 \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${SECONDARY_REPO}/releases?per_page=30" 2>/dev/null \
+              || true)
+
+            SEC_TAG=""
+            SEC_ASSETS=""
+            if [ -n "$SEC_JSON" ]; then
+              SEC_TAG=$(printf '%s' "$SEC_JSON" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          rels = [
+              (r.get("published_at") or r.get("created_at") or "", r["tag_name"])
+              for r in (data if isinstance(data, list) else [])
+              if r.get("tag_name", "").startswith("ccache-store")
+              and not r.get("draft")
+              and any(a.get("name", "").startswith("ccache.tar.zst.") for a in r.get("assets", []))
+          ]
+          rels.sort(reverse=True)
+          print(rels[0][1] if rels else "")
+          ' 2>/dev/null || true)
+              if [ -n "$SEC_TAG" ]; then
+                SEC_ASSETS=$(printf '%s' "$SEC_JSON" | python3 -c '
+          import json, sys
+          tag = sys.argv[1]
+          rels = [r for r in json.load(sys.stdin) if r.get("tag_name") == tag]
+          assets = sorted(
+              (a["name"], a["browser_download_url"])
+              for r in rels for a in r.get("assets", [])
+              if a.get("name", "").startswith("ccache.tar.zst.")
+          )
+          print("\n".join(f"{n}\t{u}" for n, u in assets))
+          ' "$SEC_TAG" 2>/dev/null || true)
+              fi
+            fi
+
+            # Zero-rate-limit HTML fallback
+            if [ -z "$SEC_TAG" ]; then
+              echo ">>> API lookup returned no tag; falling back to public Releases HTML..."
+              SEC_TAG=$(curl -fsSL --retry 3 --retry-delay 10 "https://github.com/${SECONDARY_REPO}/releases" \
+                | grep -oE "/${SECONDARY_REPO}/releases/tag/ccache-store[^\"'<> ]+" \
+                | head -n 1 | awk -F/ '{print $NF}' || true)
+            fi
+            if [ -z "$SEC_TAG" ]; then
+              echo ">>> ERROR: No ccache-store* release found in ${SECONDARY_REPO}."
+              exit 1
+            fi
+            SECONDARY_TAG="$SEC_TAG"
+            echo ">>> Secondary cache tag: ${SECONDARY_TAG} (from ${SECONDARY_REPO})"
+
+            if [ -z "$SEC_ASSETS" ]; then
+              SEC_ASSETS=$(curl -fsSL --retry 3 --retry-delay 10 "https://github.com/${SECONDARY_REPO}/releases/expanded_assets/${SECONDARY_TAG}" \
+                | grep -oE "/${SECONDARY_REPO}/releases/download/${SECONDARY_TAG}/ccache\.tar\.zst\.[^\"'<> ]+" \
+                | sort -u \
+                | awk '{n=$0; sub(/^.*\//,"",n); print n "\thttps://github.com" $0}' || true)
+            fi
+            if [ -z "$SEC_ASSETS" ]; then
+              echo ">>> ERROR: No ccache.tar.zst.* assets found in ${SECONDARY_TAG}."
+              exit 1
+            fi
+
+            DL_OK=0
+            for i in 1 2 3; do
+              rm -rf /tmp/secondary_dl
+              mkdir -p /tmp/secondary_dl
+              ALL_OK=1
+              while IFS=$'\t' read -r fname url; do
+                [ -z "$url" ] && continue
+                echo ">>> Downloading secondary asset: $fname..."
+                if ! curl -fSL --retry 4 --retry-all-errors --retry-delay 10 -o "/tmp/secondary_dl/$fname" "$url"; then
+                  ALL_OK=0
+                  break
+                fi
+              done <<< "$SEC_ASSETS"
+              if [ "$ALL_OK" -eq 1 ] && ls /tmp/secondary_dl/ccache.tar.zst.* >/dev/null 2>&1; then
+                DL_OK=1
+                break
+              fi
+              echo ">>> Secondary download attempt $i failed; retrying in 15s..."
+              sleep 15
+            done
+            if [ "$DL_OK" -ne 1 ]; then
+              echo ">>> ERROR: Failed to download secondary cache ${SECONDARY_TAG} after 3 attempts."
+              exit 1
+            fi
+
+            echo ">>> Union-extracting secondary cache into ${MERGED_DIR} (--skip-old-files, keeping primary metadata)..."
+            (
+              export LC_ALL=C
+              for part in /tmp/secondary_dl/ccache.tar.zst.*; do
+                [ -f "$part" ] || continue
+                cat "$part"
+                rm -f "$part"
+              done
+            ) | eatmydata tar --use-compress-program="zstd -d" \
+              --skip-old-files \
+              --exclude='.ccache/ccache.conf' \
+              --exclude='.ccache/stats' \
+              --exclude='.ccache/*/stats' \
+              --exclude='.ccache/tmp' \
+              --exclude='*.lock' \
+              -xf - -C "$MERGED_ROOT"
+            rm -rf /tmp/secondary_dl
+            find "$MERGED_DIR" -name '*.lock' -delete 2>/dev/null || true
+          else
+            echo ">>> [2/5] Secondary repo skipped (same as primary or empty) — recompress-only mode."
+          fi
+
+          UNION_FILES=$(find "$MERGED_DIR" -mindepth 2 -type f ! -name 'stats' ! -name '*.lock' ! -name 'ccache.conf' | wc -l)
+          UNION_MB=$(du -sm "$MERGED_DIR" | awk '{print $1}')
+          ADDED_FILES=$(( UNION_FILES - PRIMARY_FILES ))
+          ADDED_MB=$(( UNION_MB - PRIMARY_MB ))
+          ADDED_PCT=$(python3 -c "p=${PRIMARY_FILES}; a=${ADDED_FILES}; print(f'{(a*100.0/p):.2f}' if p>0 else '0.00')")
+          echo ">>> [UNION] Files: ${UNION_FILES} (+${ADDED_FILES} unique files / +${ADDED_PCT}%) | Size: ${UNION_MB} MB (+${ADDED_MB} MB) | Disk Free: $(df -h / | awk 'NR==2{print $4}')"
+
+          # ------------------------------------------------------------------
+          # 3. Maximum Recompression (with Safe Time Guard before 360m limit)
+          # ------------------------------------------------------------------
+          # Ensure ccache.conf is writable and unlimited during recompression
+          ccache -d "$MERGED_DIR" -o read_only=false || true
+          ccache -d "$MERGED_DIR" -o disable=false || true
+          ccache -d "$MERGED_DIR" -o stats=true || true
+          ccache -d "$MERGED_DIR" -M 0
+
+          echo ">>> Compression stats BEFORE recompress:"
+          ccache -d "$MERGED_DIR" -x || true
+
+          RECOMPRESS_STATUS="skipped"
+          if [ "$RECOMPRESS_LEVEL" -gt 0 ]; then
+            NOW_TS=$(date +%s)
+            ELAPSED_MINS=$(( (NOW_TS - JOB_START_TS + 59) / 60 ))
+            RECOMPRESS_MINS=$(( 360 - ELAPSED_MINS - 45 ))
+            [ "$RECOMPRESS_MINS" -lt 30 ] && RECOMPRESS_MINS=30
+            THREADS=$(nproc)
+
+            RECOMP_ARGS=(-d "$MERGED_DIR" --recompress "$RECOMPRESS_LEVEL")
+            if ccache --help 2>&1 | grep -q -- '--recompress-threads'; then
+              RECOMP_ARGS+=(--recompress-threads "$THREADS")
+            fi
+
+            echo ">>> [3/5] Recompressing cache to zstd level ${RECOMPRESS_LEVEL} (${THREADS} threads, safety cap=${RECOMPRESS_MINS}m)..."
+            RECOMP_START=$(date +%s)
+            set +e
+            timeout --signal=SIGTERM --kill-after=2m "${RECOMPRESS_MINS}m" ccache "${RECOMP_ARGS[@]}" &
+            RECOMP_PID=$!
+            while kill -0 "$RECOMP_PID" 2>/dev/null; do
+              sleep 120
+              CUR_MB=$(du -sm "$MERGED_DIR" 2>/dev/null | awk '{print $1}')
+              RMINS=$(( ( $(date +%s) - RECOMP_START ) / 60 ))
+              echo ">>> [RECOMPRESS] ${RMINS}m elapsed | Current cache size: ${CUR_MB} MB | Disk Free: $(df -h / | awk 'NR==2{print $4}')"
+            done
+            wait "$RECOMP_PID"
+            RECOMP_RC=$?
+            set -e
+
+            if [ "$RECOMP_RC" -eq 0 ]; then
+              RECOMPRESS_STATUS="complete (level ${RECOMPRESS_LEVEL})"
+              echo ">>> Recompression finished cleanly!"
+            elif [ "$RECOMP_RC" -eq 124 ] || [ "$RECOMP_RC" -eq 143 ]; then
+              RECOMPRESS_STATUS="partial-timeguard (level ${RECOMPRESS_LEVEL})"
+              echo ">>> Recompression hit ${RECOMPRESS_MINS}m safety cap — all completed files are safely at level ${RECOMPRESS_LEVEL}; remaining files stay valid."
+              find "$MERGED_DIR" -type f -name '*.tmp*' -delete 2>/dev/null || true
+            else
+              echo ">>> ERROR: ccache --recompress failed unexpectedly with exit ${RECOMP_RC}."
+              exit "$RECOMP_RC"
+            fi
+          else
+            echo ">>> [3/5] Recompression skipped (recompress_level=0)."
+          fi
+
+          POST_RECOMP_MB=$(du -sm "$MERGED_DIR" | awk '{print $1}')
+          SAVED_MB=$(( UNION_MB - POST_RECOMP_MB ))
+          SAVED_PCT=$(python3 -c "u=${UNION_MB}; s=${SAVED_MB}; print(f'{(s*100.0/u):.2f}' if u>0 else '0.00')")
+          echo ">>> [POST-RECOMPRESS] Size: ${POST_RECOMP_MB} MB (saved ${SAVED_MB} MB / ${SAVED_PCT}%)"
+
+          # ------------------------------------------------------------------
+          # 4. Enforce Final Max Size Cap (limit_multiple=0.98 prevents 80% over-trim) & Normalize Config
+          # ------------------------------------------------------------------
+          echo ">>> [4/5] Rebuilding bucket stats & enforcing ${MAX_SIZE_GB}G cap (limit_multiple=0.98)..."
+          ccache -d "$MERGED_DIR" -M "${MAX_SIZE_GB}G"
+          ccache -d "$MERGED_DIR" -o limit_multiple=0.98
+          ccache -d "$MERGED_DIR" -c
+
+          # Restore fast runtime config for future compile passes (level-19 files still decompress at full speed)
+          ccache -d "$MERGED_DIR" -o limit_multiple=0.90
+          ccache -d "$MERGED_DIR" -o read_only=false
+          ccache -d "$MERGED_DIR" -o disable=false
+          ccache -d "$MERGED_DIR" -o stats=true
+          ccache -d "$MERGED_DIR" -o compression=true
+          ccache -d "$MERGED_DIR" -o compression_level=7
+          ccache -d "$MERGED_DIR" -o direct_mode=true
+          ccache -d "$MERGED_DIR" -o inode_cache=true
+          ccache -d "$MERGED_DIR" -o sloppiness=include_file_mtime,include_file_ctime,time_macros,pch_defines,locale
+          ccache -d "$MERGED_DIR" -z || true
+          rm -rf "${MERGED_DIR}/tmp"
+          find "$MERGED_DIR" -name '*.lock' -delete 2>/dev/null || true
+
+          FINAL_FILES=$(find "$MERGED_DIR" -mindepth 2 -type f ! -name 'stats' ! -name '*.lock' ! -name 'ccache.conf' | wc -l)
+          FINAL_MB=$(du -sm "$MERGED_DIR" | awk '{print $1}')
+          echo ">>> Compression stats AFTER recompress & cleanup:"
+          ccache -d "$MERGED_DIR" -x || true
+          ccache -d "$MERGED_DIR" -s -v || ccache -d "$MERGED_DIR" -s || true
+          echo "================================================================="
+          echo ">>> UNION SUMMARY:"
+          echo ">>>   Primary (${PRIMARY_TAG}): ${PRIMARY_FILES} files | ${PRIMARY_MB} MB"
+          echo ">>>   After Union (+${SECONDARY_TAG}): ${UNION_FILES} files (+${ADDED_FILES} / +${ADDED_PCT}%) | ${UNION_MB} MB"
+          echo ">>>   After Recompress (${RECOMPRESS_STATUS}): ${POST_RECOMP_MB} MB (-${SAVED_MB} MB / -${SAVED_PCT}%)"
+          echo ">>>   Final (cap=${MAX_SIZE_GB}G): ${FINAL_FILES} files | ${FINAL_MB} MB"
+          echo "================================================================="
+
+          if [ "$FINAL_MB" -lt 100 ]; then
+            echo ">>> ERROR: Final cache is only ${FINAL_MB} MB; aborting upload to protect existing releases."
+            exit 1
+          fi
+
+          # ------------------------------------------------------------------
+          # 5. Pack & Atomically Upload Union Cache Release
+          # ------------------------------------------------------------------
+          echo ">>> [5/5] Packing merged cache into 1800M parts..."
+          mkdir -p /tmp/ccache_out
+          tar --use-compress-program="zstd -T0 -1" -cf - -C "$MERGED_ROOT" .ccache | split -b 1800M - /tmp/ccache_out/ccache.tar.zst.
+          ls -lh /tmp/ccache_out/
+
+          BASE_TAG="ccache-store-union-${RUN_NUM}"
+          FINAL_TAG=""
+          UPLOAD_OK=0
+          NOTES="Merged CCache union (${FINAL_FILES} files, ${FINAL_MB}MB, cap=${MAX_SIZE_GB}G, recompress=${RECOMPRESS_STATUS}). Primary: ${PRIMARY_TAG} (${PRIMARY_FILES} files / ${PRIMARY_MB}MB) + Secondary: ${SECONDARY_REPO}@${SECONDARY_TAG} (+${ADDED_FILES} unique files / +${ADDED_PCT}%)."
+
+          for i in 1 2 3; do
+            ATTEMPT_TAG="$BASE_TAG"
+            [ "$i" -gt 1 ] && ATTEMPT_TAG="${BASE_TAG}-r${i}"
+            gh release delete "$ATTEMPT_TAG" -R "$REPO_SLUG" --yes --cleanup-tag 2>/dev/null || true
+            sleep 5
+            if gh release create "$ATTEMPT_TAG" /tmp/ccache_out/ccache.tar.zst.* \
+              -R "$REPO_SLUG" \
+              --title "CCache Union Store (Run #${RUN_NUM} - ${FINAL_MB}MB)" \
+              --notes "$NOTES"; then
+              FINAL_TAG="$ATTEMPT_TAG"
+              UPLOAD_OK=1
+              break
+            fi
+            echo ">>> Upload attempt $i failed (${ATTEMPT_TAG}); cleaning partial release & retrying in 15s..."
+            gh release delete "$ATTEMPT_TAG" -R "$REPO_SLUG" --yes --cleanup-tag 2>/dev/null || true
+            sleep 15
+          done
+
+          if [ "$UPLOAD_OK" -ne 1 ]; then
+            echo ">>> ERROR: Failed to upload ${BASE_TAG} after 3 attempts (existing releases untouched)."
+            exit 1
+          fi
+
+          echo ">>> Successfully uploaded ${FINAL_TAG}!"
+          if [ "$PRUNE_OLD" = "true" ]; then
+            echo ">>> Pruning older ccache-store* releases in ${REPO_SLUG}..."
+            OLD_TAGS=$(gh api "repos/${REPO_SLUG}/releases?per_page=100" | python3 -c '
+          import json, sys
+          keep = sys.argv[1]
+          print("\n".join(
+              r["tag_name"] for r in json.load(sys.stdin)
+              if r.get("tag_name", "").startswith("ccache-store") and r["tag_name"] != keep
+          ))
+          ' "$FINAL_TAG" || true)
+            for t in $OLD_TAGS; do
+              echo ">>> Deleting old cache release: $t"
+              gh release delete "$t" -R "$REPO_SLUG" --yes --cleanup-tag || true
+            done
+          fi
