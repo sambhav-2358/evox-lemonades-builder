@@ -10,11 +10,11 @@ on:
       max_size_gb:
         description: "Final CCache max size cap in GB after union & recompression"
         type: choice
-        default: "36"
+        default: "40"
         options:
+          - "40"
           - "36"
           - "33"
-          - "40"
           - "28"
       recompress_level:
         description: "Zstd recompression level (19 = max standard zstd compression, 15 = near-max & faster, 0 = skip)"
@@ -30,6 +30,19 @@ on:
         description: "Delete older ccache-store* releases in this repo after atomic upload succeeds"
         type: boolean
         default: true
+      min_vm_score:
+        description: "Minimum SHA512-16k VM score in kB/s (2200000 = S-TIER only, 2000000 = A-TIER Xeon+, 0 = keep any VM)"
+        type: choice
+        default: "2200000"
+        options:
+          - "2200000"
+          - "2000000"
+          - "1850000"
+          - "0"
+      auto_reroll_slow_vm:
+        description: "Auto-skip VMs below min_vm_score in 15s to roll faster silicon on next try (up to 30 tries)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -38,13 +51,77 @@ jobs:
   union:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        pass: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
 
     steps:
-      - name: Record Start Time, Safe Disk Prep & Install Tools
-        id: prep
+      - name: Check If Union Already Uploaded, Record Start Time & 15s VM Speed Probe
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUTO_REROLL: ${{ inputs.auto_reroll_slow_vm != false && 'true' || 'false' }}
+          MIN_VM_SCORE: ${{ inputs.min_vm_score || '2200000' }}
+          CUR_PASS: ${{ matrix.pass }}
+          MAX_PASS: 30
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          echo "job_start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+          DONE_MATCH=$(curl -fsSL --retry 3 --retry-delay 5 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/releases?per_page=30" 2>/dev/null \
+            | grep -oE "\"tag_name\"[[:space:]]*:[[:space:]]*\"ccache-store-union-${RUN_NUM}(\"|-r[0-9]+\")" \
+            | head -n 1 || true)
+          if [ -n "$DONE_MATCH" ]; then
+            echo ">>> Union already uploaded in an earlier try! Skipping Try ${CUR_PASS}/${MAX_PASS}."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 15-second instant VM silicon & CPU speed probe (wall-clock SHA-512, immune to SHA-NI skew)
+          CPU_MODEL=$(lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}')
+          CORES=$(nproc)
+          STEAL=$(vmstat 1 2 | awk 'NR==2{for(i=1;i<=NF;i++) if($i=="st") c=i} END{print (c?$c:0)}')
+          SCORE=$(openssl speed -elapsed -multi "$CORES" -seconds 2 sha512 2>/dev/null \
+            | awk '/^[[:space:]]*(sha512|evp)[[:space:]]/{gsub(/[^0-9.]/, "", $NF); print int($NF); exit}')
+          SCORE=${SCORE:-0}
+          STEAL=${STEAL:-0}
+
+          # Tries 1-27 enforce strict MIN_VM_SCORE (2.2M S-TIER); Tries 28-29 relax to 2.0M A-TIER safety net; Try 30 runs unconditionally
+          REQ_SCORE="$MIN_VM_SCORE"
+          if [ "$CUR_PASS" -ge $((MAX_PASS - 2)) ] && [ "$CUR_PASS" -lt "$MAX_PASS" ] && [ "$REQ_SCORE" -gt 2000000 ]; then
+            REQ_SCORE=2000000
+          fi
+          echo ">>> [VM PROBE] Try ${CUR_PASS}/${MAX_PASS} | CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL}% | SHA512-16k: ${SCORE} kB/s | Required: >=${REQ_SCORE} kB/s"
+
+          if [ "$REQ_SCORE" -gt 0 ] && { [ "$STEAL" -ge 10 ] || { [ "$SCORE" -gt 0 ] && [ "$SCORE" -lt "$REQ_SCORE" ]; }; }; then
+            echo ">>> [VM GRADE] [SKIP] Below threshold (<${REQ_SCORE} kB/s or high steal)!"
+            if [ "$AUTO_REROLL" = "true" ] && [ "$CUR_PASS" -lt "$MAX_PASS" ]; then
+              echo ">>> [VM AUTO-REROLL] Waiting 5s for host rotation, then rolling next VM on Try $((CUR_PASS + 1))/${MAX_PASS}..."
+              sleep 5
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo ">>> Final try or auto-reroll disabled — continuing on this VM."
+          elif [ "$SCORE" -ge 2200000 ]; then
+            echo ">>> [VM GRADE] [S-TIER] Fast silicon (>=2.2M kB/s) — KEEP THIS RUNNER!"
+          elif [ "$SCORE" -ge 2000000 ]; then
+            echo ">>> [VM GRADE] [A-TIER] Healthy fast runner (>=2.0M kB/s) — KEEP!"
+          elif [ "$SCORE" -gt 0 ]; then
+            echo ">>> [VM GRADE] [B-TIER] Acceptable runner — KEEP!"
+          else
+            echo ">>> [VM GRADE] [UNKNOWN] Probe returned 0 — continuing normally."
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Safe Disk Prep & Install Tools
+        if: steps.check.outputs.skip != 'true'
         run: |
           set -eo pipefail
-          echo "job_start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
 
           sudo systemctl stop docker docker.socket containerd mysql postgresql mongod redis-server nginx apache2 2>/dev/null || true
           for d in \
@@ -78,13 +155,20 @@ jobs:
           if ! command -v gh >/dev/null 2>&1; then
             APT_PKGS="gh $APT_PKGS"
           fi
+          APT_OK=0
           for i in 1 2 3; do
             if sudo apt-get -o Acquire::Retries=5 update \
               && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends $APT_PKGS; then
+              APT_OK=1
               break
             fi
+            echo ">>> apt-get attempt $i failed; retrying in 10s..."
             sleep 10
           done
+          if [ "$APT_OK" -ne 1 ]; then
+            echo ">>> ERROR: apt-get install failed after 3 attempts."
+            exit 1
+          fi
           sudo apt-get clean
           sudo rm -rf /var/lib/apt/lists/*
 
@@ -95,18 +179,18 @@ jobs:
 
           ccache --version
           gh --version
-          lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/, "", $2); print ">>> CPU:", $2; exit}'
           df -h /
 
       - name: Download, Union, Max-Compress & Atomically Upload Merged CCache
+        if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_SLUG: ${{ github.repository }}
           SECONDARY_REPO: ${{ inputs.secondary_repo }}
-          MAX_SIZE_GB: ${{ inputs.max_size_gb || '36' }}
+          MAX_SIZE_GB: ${{ inputs.max_size_gb || '40' }}
           RECOMPRESS_LEVEL: ${{ inputs.recompress_level || '19' }}
           PRUNE_OLD: ${{ inputs.prune_old_releases != false && 'true' || 'false' }}
-          JOB_START_TS: ${{ steps.prep.outputs.job_start_ts }}
+          JOB_START_TS: ${{ steps.check.outputs.job_start_ts }}
           RUN_NUM: ${{ github.run_number }}
         run: |
           set -eo pipefail
@@ -307,7 +391,6 @@ jobs:
           # ------------------------------------------------------------------
           # 3. Maximum Recompression (with Safe Time Guard before 360m limit)
           # ------------------------------------------------------------------
-          # Ensure ccache.conf is writable and unlimited during recompression
           ccache -d "$MERGED_DIR" -o read_only=false || true
           ccache -d "$MERGED_DIR" -o disable=false || true
           ccache -d "$MERGED_DIR" -o stats=true || true
