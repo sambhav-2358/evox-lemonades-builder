@@ -587,7 +587,7 @@ jobs:
           lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT 2>/dev/null || true
           df -h / /mnt ~/evox 2>/dev/null || df -h / ~/evox
 
-      - name: Repo Sync (-darwin Pruned) + Manifest Fingerprint + Overlapped Cache & Graph Download
+      - name: Repo Sync (-darwin Pruned) + frameworks/av QPR2 Guard + Manifest Fingerprint + Overlapped Cache & Graph Download
         id: sync
         if: steps.check.outputs.skip != 'true'
         env:
@@ -799,6 +799,40 @@ jobs:
           record_batch_revs /tmp/batch2.txt
           find .repo -name "*.pack" -delete
 
+          # Auto-swap lagging Evolution-X/frameworks_av to LineageOS/android_frameworks_av (lineage-24.2) if EvoX lacks QPR2 modules
+          # Auto-skips cleanly once Evolution-X/frameworks_av is rebased upstream.
+          if [ -d frameworks/av ]; then
+            AV_HAS_MR=$(grep -rn '"android\.media\.mediarecorder-aconfig-java"' frameworks/av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+            AV_HAS_REL=$(grep -rn '"android\.media\.reliability-aconfig-java"' frameworks/av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+            AV_HAS_C2V2=$(grep -rn '"libcodec2-aidl-V2-defaults"' frameworks/av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+            if [ -z "$AV_HAS_MR" ] || [ -z "$AV_HAS_REL" ] || [ -z "$AV_HAS_C2V2" ]; then
+              echo ">>> [FRAMEWORKS_AV GUARD] Evolution-X/frameworks_av missing QPR2 modules (mediarecorder=$([ -n "$AV_HAS_MR" ] && echo OK || echo MISS), reliability=$([ -n "$AV_HAS_REL" ] && echo OK || echo MISS), c2-v2=$([ -n "$AV_HAS_C2V2" ] && echo OK || echo MISS)). Checking LineageOS/android_frameworks_av (lineage-24.2)..."
+              rm -rf /tmp/los_frameworks_av
+              if git clone --depth=1 -b lineage-24.2 https://github.com/LineageOS/android_frameworks_av /tmp/los_frameworks_av 2>/dev/null; then
+                LOS_MR=$(grep -rn '"android\.media\.mediarecorder-aconfig-java"' /tmp/los_frameworks_av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+                LOS_REL=$(grep -rn '"android\.media\.reliability-aconfig-java"' /tmp/los_frameworks_av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+                LOS_C2V2=$(grep -rn '"libcodec2-aidl-V2-defaults"' /tmp/los_frameworks_av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+                if [ -n "$LOS_MR" ] || [ -n "$LOS_REL" ] || [ -n "$LOS_C2V2" ]; then
+                  echo ">>> [FRAMEWORKS_AV GUARD] LineageOS/android_frameworks_av (lineage-24.2) has QPR2 modules (mediarecorder=$([ -n "$LOS_MR" ] && echo OK || echo MISS), reliability=$([ -n "$LOS_REL" ] && echo OK || echo MISS), c2-v2=$([ -n "$LOS_C2V2" ] && echo OK || echo MISS))! Swapping frameworks/av cleanly..."
+                  rm -rf frameworks/av
+                  mv /tmp/los_frameworks_av frameworks/av
+                  NEW_AV_REV=$(git -C frameworks/av rev-parse HEAD 2>/dev/null || echo "UNKNOWN")
+                  grep -v '^frameworks/av ' /tmp/tree_revs.txt > /tmp/tree_revs.tmp || true
+                  mv /tmp/tree_revs.tmp /tmp/tree_revs.txt
+                  echo "frameworks/av ${NEW_AV_REV}" >> /tmp/tree_revs.txt
+                  echo ">>> [FRAMEWORKS_AV GUARD] Swapped to LineageOS/android_frameworks_av@${NEW_AV_REV}!"
+                else
+                  echo ">>> [FRAMEWORKS_AV GUARD] LineageOS lineage-24.2 also lacks those modules; keeping Evolution-X/frameworks_av."
+                  rm -rf /tmp/los_frameworks_av
+                fi
+              else
+                echo ">>> [FRAMEWORKS_AV GUARD] Failed to clone LineageOS/android_frameworks_av (lineage-24.2); keeping Evolution-X/frameworks_av."
+              fi
+            else
+              echo ">>> [FRAMEWORKS_AV GUARD] Evolution-X/frameworks_av already has QPR2 modules — no swap needed!"
+            fi
+          fi
+
           echo ">>> [UPSTREAM REPO DRIFT AUDIT]"
           for rp in frameworks/av frameworks/base frameworks/native external/abseil-cpp vendor/evolution vendor/lineage packages/apps/Settings packages/apps/LineageParts build/soong hardware/oplus device/oneplus/sm8250-common device/oneplus/lemonades; do
             if [ -d "$rp/.git" ] || [ -f "$rp/.git" ]; then
@@ -811,7 +845,7 @@ jobs:
             LC_ALL=C sort -u /tmp/tree_revs.txt
             echo "OUTPUT_MODE=${OUTPUT_MODE}"
             echo "USE_D8=${USE_D8}"
-            echo "GRAPH_SCHEMA=v7-cnb-d8-fp-audit"
+            echo "GRAPH_SCHEMA=v8-cnb-d8-fp-avguard"
             sha256sum "$GITHUB_WORKSPACE/lemonades.xml"
           ) | sha256sum | awk '{print $1}' )
           echo ">>> [MANIFEST SHA] ${MANIFEST_SHA} (from $(wc -l < /tmp/tree_revs.txt) repos)"
@@ -874,7 +908,7 @@ jobs:
           fi
           df -h / ~/evox
 
-      - name: Configure Target & Compile (Verified FP HAL + Soong Auto-Heal / Full Audit + Classic Ninja)
+      - name: Configure Target & Compile (Verified FP HAL + Soong Auto-Heal / Full .bp Audit + Classic Ninja)
         id: compile
         if: steps.check.outputs.skip != 'true'
         env:
@@ -990,13 +1024,11 @@ jobs:
           for name, bp in fp_modules:
               print(f"    - {name} ({bp})")
 
-          # Verify proprietary odm fingerprint daemon blob exists
           odm_fp = list(pathlib.Path("vendor/oneplus").rglob("*biometrics.fingerprint*")) if pathlib.Path("vendor/oneplus").exists() else []
           print(f">>> [FINGERPRINT HAL AUDIT] Vendor ODM fingerprint blobs found: {len(odm_fp)}")
           for f in odm_fp[:6]:
               print(f"    - {f}")
 
-          # Check UDFPS sensor naming sync (sensors.udfps vs sensors.oplus)
           udfps_mods = []
           if pathlib.Path("hardware/oplus/sensors").exists():
               for bp in pathlib.Path("hardware/oplus/sensors").rglob("Android.bp"):
@@ -1004,7 +1036,6 @@ jobs:
                       udfps_mods.append(m.group(1))
           print(f">>> [FINGERPRINT HAL AUDIT] hardware/oplus/sensors modules: {', '.join(sorted(set(udfps_mods))) or 'NONE'}")
 
-          # Inspect all device/oneplus/*.mk fingerprint package references
           dev_root = pathlib.Path("device/oneplus")
           mk_refs = []
           if dev_root.exists():
@@ -1015,7 +1046,6 @@ jobs:
           print(f">>> [FINGERPRINT HAL AUDIT] device/oneplus/*.mk references: {mk_refs or 'NONE'}")
 
           avail_names = {n for n, _ in fp_modules}
-          # Prefer hardware/oplus/fingerprint's service (android.hardware.biometrics.fingerprint-service.oplus or matching oplus service)
           preferred = None
           for cand in (
               "android.hardware.biometrics.fingerprint-service.oplus",
@@ -1031,7 +1061,6 @@ jobs:
           if not preferred:
               print(">>> [FINGERPRINT HAL ERROR] No fingerprint service binary found in hardware/oplus, hardware/oneplus, or device/oneplus!")
               if pathlib.Path("hardware/oplus/fingerprint").exists():
-                  print(">>> Contents of hardware/oplus/fingerprint/:")
                   for p in sorted(pathlib.Path("hardware/oplus/fingerprint").rglob("*")):
                       print("   ", p)
               sys.exit(1)
@@ -1048,7 +1077,6 @@ jobs:
                   if new_txt != txt:
                       mk.write_text(new_txt)
 
-          # Ensure preferred fingerprint service is actually in PRODUCT_PACKAGES (never missing!)
           all_dev_mk = "\n".join(p.read_text(errors="ignore") for p in dev_root.rglob("*.mk")) if dev_root.exists() else ""
           if preferred not in all_dev_mk:
               lmk = pathlib.Path("device/oneplus/lemonades/lineage_lemonades.mk")
@@ -1056,12 +1084,11 @@ jobs:
               print(f">>> [FINGERPRINT HAL ENFORCED] Added {preferred} to {lmk}")
           PY
 
-          # Strip non-existent face-service.oneplus only if undefined
           if ! grep -rn 'name: "android.hardware.biometrics.face-service.oneplus"' device/ hardware/ vendor/ 2>/dev/null; then
             grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
           fi
 
-          # Pre-build Android.bp auto-healer (goldfish c2, camera_package_name_defaults, CTS media aconfig, libabsl umbrella, ALL missing team modules)
+          # Pre-build *.bp auto-healer (scans all *.bp files; auto-skips once upstream fixes them)
           python3 - <<'PY'
           import os, pathlib, re
 
@@ -1073,28 +1100,29 @@ jobs:
 
           for dirpath, dirnames, filenames in os.walk("."):
               dirnames[:] = [d for d in dirnames if d not in skip_dirs]
-              if "Android.bp" not in filenames:
-                  continue
-              bp = pathlib.Path(dirpath) / "Android.bp"
-              raw = bp.read_text(errors="ignore")
-              if "name:" not in raw and "default_team" not in raw and "trendy_team_" not in raw:
-                  continue
-              clean = re.sub(r'/\*.*?\*/', '', raw, flags=re.S)
-              clean = re.sub(r'(?m)(^|[^:])//[^\n]*', r'\1', clean)
-              for m in re.finditer(r'\bname\s*:\s*"([^"]+)"', clean):
-                  all_defined_names.add(m.group(1))
-              for m in re.finditer(r'\bdefault_team\s*:\s*"([^"]+)"', clean):
-                  referenced_teams.add(m.group(1))
-              for m in re.finditer(r'\bteam\s*:\s*"(trendy_team_[^"]+)"', clean):
-                  referenced_teams.add(m.group(1))
-              if template_block is None and "trendy_team_aaos_framework" in clean:
-                  tm = re.search(r'(?ms)^[ \t]*team\s*\{[^}]*name\s*:\s*"trendy_team_aaos_framework"[^}]*\}', clean)
-                  if tm:
-                      template_file, template_block = bp, tm.group(0)
-              elif template_block is None and "trendy_team_id" in clean:
-                  tm = re.search(r'(?ms)^[ \t]*team\s*\{[^}]*name\s*:\s*"[^"]+"[^}]*\}', clean)
-                  if tm:
-                      template_file, template_block = bp, tm.group(0)
+              for fname in filenames:
+                  if not fname.endswith(".bp"):
+                      continue
+                  bp = pathlib.Path(dirpath) / fname
+                  raw = bp.read_text(errors="ignore")
+                  if "name:" not in raw and "default_team" not in raw and "trendy_team_" not in raw:
+                      continue
+                  clean = re.sub(r'/\*.*?\*/', '', raw, flags=re.S)
+                  clean = re.sub(r'(?m)(^|[^:])//[^\n]*', r'\1', clean)
+                  for m in re.finditer(r'\bname\s*:\s*"([^"]+)"', clean):
+                      all_defined_names.add(m.group(1))
+                  for m in re.finditer(r'\bdefault_team\s*:\s*"([^"]+)"', clean):
+                      referenced_teams.add(m.group(1))
+                  for m in re.finditer(r'\bteam\s*:\s*"(trendy_team_[^"]+)"', clean):
+                      referenced_teams.add(m.group(1))
+                  if template_block is None and "trendy_team_aaos_framework" in clean:
+                      tm = re.search(r'(?ms)^[ \t]*team\s*\{[^}]*name\s*:\s*"trendy_team_aaos_framework"[^}]*\}', clean)
+                      if tm:
+                          template_file, template_block = bp, tm.group(0)
+                  elif template_block is None and "trendy_team_id" in clean:
+                      tm = re.search(r'(?ms)^[ \t]*team\s*\{[^}]*name\s*:\s*"[^"]+"[^}]*\}', clean)
+                      if tm:
+                          template_file, template_block = bp, tm.group(0)
 
           goldfish_bp = pathlib.Path("device/generic/goldfish/codecs/c2/Android.bp")
           if goldfish_bp.exists() and "libcodec2-aidl-V2-defaults" not in all_defined_names:
@@ -1619,7 +1647,7 @@ jobs:
                       sys.stderr.write(">>> [SOONG AUTO-HEAL] Simplified libabsl shim to header-only fallback after variant clash\n")
                       fixed += 1
 
-          pat = re.compile(r'error:\s+([^\s:]+Android\.bp):(\d+):\d+:\s+"([^"]+)"[^\n]*depends on undefined module\s+"([^"]+)"')
+          pat = re.compile(r'error:\s+([^\s:]+\.bp):(\d+):\d+:\s+"([^"]+)"[^\n]*depends on undefined module\s+"([^"]+)"')
           matches = list(dict.fromkeys(pat.findall(log)))
 
           def is_safe_non_rom(bp_rel: str) -> bool:
@@ -1675,7 +1703,7 @@ jobs:
               if [ "${healed:-0}" -gt 0 ]; then
                 echo ">>> [SOONG AUTO-HEAL] Patched ${healed} safe issue(s) on attempt ${attempt}/20; retrying soong_build..."
               else
-                echo ">>> [SOONG FULL-ERROR AUDIT] Unhealed real ROM error hit (exit $rc). Running rapid multi-pass discovery to collect ALL remaining Soong errors in this single VM..."
+                echo ">>> [SOONG FULL-ERROR AUDIT] Unhealed real ROM error hit (exit $rc). Running rapid multi-pass discovery across ALL *.bp files..."
                 rm -rf /tmp/soong_audit_bak /tmp/soong_audit_report.txt
                 mkdir -p /tmp/soong_audit_bak
                 : > /tmp/soong_audit_report.txt
@@ -1700,8 +1728,7 @@ jobs:
                   for e in new_errs:
                       f.write(e + "\n")
 
-          # Temporarily bypass undefined module refs so soong_build can reach subsequent mutator passes
-          pat = re.compile(r'error:\s+([^\s:]+Android\.bp):(\d+):\d+:\s+"([^"]+)"[^\n]*depends on undefined module\s+"([^"]+)"')
+          pat = re.compile(r'error:\s+([^\s:]+\.bp):(\d+):\d+:\s+"([^"]+)"[^\n]*depends on undefined module\s+"([^"]+)"')
           matches = list(dict.fromkeys(pat.findall(log)))
           bypassed = 0
           for bp_rel, line_s, mod_name, dep in matches:
@@ -1748,7 +1775,6 @@ jobs:
                   fi
                 done
 
-                # Restore all temporarily bypassed Android.bp files cleanly
                 if [ -d /tmp/soong_audit_bak ]; then
                   (cd /tmp/soong_audit_bak && find . -type f -exec cp --parents -f {} ~/evox/ \;) 2>/dev/null || true
                   rm -rf /tmp/soong_audit_bak
