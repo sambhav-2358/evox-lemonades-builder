@@ -972,6 +972,40 @@ jobs:
 
           # Strip non-existent face-service.oneplus
           grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
+          # Auto-fix upstream Evolution X cnb / A17 CP2A mid-rebase Android.bp mismatches (auto-skips once upstream fixes them)
+          python3 - <<'PY'
+          import pathlib, re
+
+          # 1) Goldfish emulator c2 HAL expects libcodec2-aidl-V2-defaults while EvoX frameworks_av still defines libcodec2-aidl-defaults
+          goldfish_bp = pathlib.Path("device/generic/goldfish/codecs/c2/Android.bp")
+          if goldfish_bp.exists():
+              gtxt = goldfish_bp.read_text(errors="ignore")
+              if '"libcodec2-aidl-V2-defaults"' in gtxt:
+                  v2_defined = any(
+                      re.search(r'name:\s*"libcodec2-aidl-V2-defaults"', bp.read_text(errors="ignore"))
+                      for root in ("frameworks/av", "hardware")
+                      if pathlib.Path(root).exists()
+                      for bp in pathlib.Path(root).rglob("Android.bp")
+                  )
+                  if not v2_defined:
+                      goldfish_bp.write_text(gtxt.replace('"libcodec2-aidl-V2-defaults"', '"libcodec2-aidl-defaults"'))
+                      print(">>> Patched device/generic/goldfish/codecs/c2/Android.bp: libcodec2-aidl-V2-defaults -> libcodec2-aidl-defaults")
+
+          # 2) libcameraservice references camera_package_name_defaults removed from vendor/lineage
+          cam_bp = pathlib.Path("frameworks/av/services/camera/libcameraservice/Android.bp")
+          if cam_bp.exists():
+              ctxt = cam_bp.read_text(errors="ignore")
+              if '"camera_package_name_defaults"' in ctxt and not re.search(r'name:\s*"camera_package_name_defaults"', ctxt):
+                  cam_defined = any(
+                      re.search(r'name:\s*"camera_package_name_defaults"', bp.read_text(errors="ignore"))
+                      for root in ("vendor", "build/soong", "frameworks/av")
+                      if pathlib.Path(root).exists()
+                      for bp in pathlib.Path(root).rglob("Android.bp")
+                  )
+                  if not cam_defined:
+                      cam_bp.write_text(ctxt.rstrip() + '\n\ncc_defaults {\n    name: "camera_package_name_defaults",\n}\n')
+                      print(">>> Added fallback cc_defaults for camera_package_name_defaults in frameworks/av/services/camera/libcameraservice/Android.bp")
+          PY
 
           # Patch soong.go (GOMEMLIMIT=30GiB/GOGC=80 for soong_build ONLY), kati.go, runSoong/BuildSoong, and UseSiso() -> classic C++ ninja
           SOONG_SKIP_PATCHED=$(python3 - <<'PY'
