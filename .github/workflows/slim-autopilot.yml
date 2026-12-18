@@ -62,11 +62,11 @@ on:
           - "1850000"
           - "0"
       min_vm_score:
-        description: "Stage 3 (Final ROM Build) minimum SHA512-16k VM score in kB/s (2200000 = STRICT S-TIER ONLY)"
+        description: "Stage 3 (Final ROM Build) minimum SHA512-16k VM score in kB/s (2900000 = STRICT S-TIER ONLY)"
         type: choice
-        default: "2200000"
+        default: "2900000"
         options:
-          - "2200000"
+          - "2900000"
           - "2000000"
           - "1850000"
           - "0"
@@ -122,7 +122,7 @@ jobs:
           REQ_SLOT: ${{ inputs.account_slot || 'auto' }}
           REQ_SESSION: ${{ inputs.session_id }}
           SNIPER_MIN_VM_SCORE: ${{ inputs.sniper_min_vm_score || '2000000' }}
-          ROM_MIN_VM_SCORE: ${{ inputs.min_vm_score || '2200000' }}
+          ROM_MIN_VM_SCORE: ${{ inputs.min_vm_score || '2900000' }}
           CUR_PASS: ${{ matrix.pass }}
           RUN_ID: ${{ github.run_id }}
           RUN_NUM: ${{ github.run_number }}
@@ -192,8 +192,8 @@ jobs:
               exit 0
             fi
             echo ">>> Final pass (${MAX_PASS}/${MAX_PASS}) or auto-reroll disabled — continuing on this VM."
-          elif [ "$SCORE" -ge 2200000 ]; then
-            echo ">>> [VM GRADE] [S-TIER] Fast silicon (>=2.2M kB/s) — KEEP THIS RUNNER!"
+          elif [ "$SCORE" -ge 2900000 ]; then
+            echo ">>> [VM GRADE] [S-TIER] Fast silicon (>=2.9M kB/s) — KEEP THIS RUNNER!"
           elif [ "$SCORE" -ge 2000000 ]; then
             echo ">>> [VM GRADE] [A-TIER] Healthy fast runner (>=2.0M kB/s) — KEEP!"
           elif [ "$SCORE" -gt 0 ]; then
@@ -3404,7 +3404,7 @@ jobs:
                 -f output_mode="$OUTPUT_MODE" \
                 -f use_d8="$USE_D8" \
                 -f sniper_min_vm_score="${{ inputs.sniper_min_vm_score || '2000000' }}" \
-                -f min_vm_score="${{ inputs.min_vm_score || '2200000' }}" \
+                -f min_vm_score="${{ inputs.min_vm_score || '2900000' }}" \
                 -f auto_reroll_slow_vm="${{ inputs.auto_reroll_slow_vm != false && 'true' || 'false' }}"; then
                 OK=1
                 break
