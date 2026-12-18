@@ -74,6 +74,10 @@ on:
         description: "Auto-skip slow VMs to roll faster silicon on next pass (up to 167 tries)"
         type: boolean
         default: true
+      enable_signing:
+        description: "Sign build inline with persistent private keys (sambhav-2358/evox-signing-keys) for dirty-flashable updates"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -83,11 +87,12 @@ env:
   WORKFLOW_FILE: "slim-autopilot.yml"
   PRIMARY_REPO: "sambhav-2358/evox-lemonades-builder"
   SECONDARY_REPO: "sambhav2358/evox-lemondes-builder"
+  SIGNING_KEYS_REPO: "sambhav-2358/evox-signing-keys"
   RECOMPRESS_LEVEL: "6"
   MAX_PASS: "167"
   STATE_TAG: "slim-autopilot-state"
   CACHE_SCHEMA: "v4-cc414-noafdo-nolto-g0"
-  GRAPH_SCHEMA: "v14-cnb-noafdo-nolto-noproflist-g0-d8-vab7g-capex-slim"
+  GRAPH_SCHEMA: "v15-cnb-noafdo-nolto-noproflist-g0-d8-vab7g-capex-signed-slim"
   CCACHE_VER: "4.14.4"
 
 jobs:
@@ -127,6 +132,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_NUM: ${{ github.run_number }}
           REPO_SLUG: ${{ github.repository }}
+          ENABLE_SIGNING: ${{ inputs.enable_signing != false && 'true' || 'false' }}
         run: |
           set -eo pipefail
           echo "job_start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
@@ -134,6 +140,14 @@ jobs:
           if [ "$CUR_PASS" -eq 1 ] && [ "$HAS_PAT" != "true" ]; then
             echo "::error::Missing repository secret AUTOPILOT_PAT! Add a PAT (repo + workflow scopes) in Settings -> Secrets and variables -> Actions as AUTOPILOT_PAT."
             exit 1
+          fi
+
+          if [ "$CUR_PASS" -eq 1 ] && [ "$ENABLE_SIGNING" = "true" ]; then
+            if ! gh api "repos/${SIGNING_KEYS_REPO}" >/dev/null 2>&1; then
+              echo "::error::Cannot access private signing keys repo '${SIGNING_KEYS_REPO}' with AUTOPILOT_PAT! Make sure '${SIGNING_KEYS_REPO}' exists, 'sambhav2358' is an accepted collaborator (if running on secondary account), and AUTOPILOT_PAT has full 'repo' scope."
+              exit 1
+            fi
+            echo ">>> [SIGNING PREFLIGHT] Verified access to private keys repo: ${SIGNING_KEYS_REPO}"
           fi
 
           STATE_ASSETS=$(gh release view "$STATE_TAG" -R "$REPO_SLUG" --json assets -q '.assets[].name' 2>/dev/null || true)
@@ -212,6 +226,7 @@ jobs:
             echo "PEER_WAIT_MAX=${{ inputs.peer_wait_max_mins || '120' }}"
             echo "OUTPUT_MODE=${{ inputs.output_mode || 'fastboot' }}"
             echo "USE_D8=${{ inputs.use_d8 != false && 'true' || 'false' }}"
+            echo "ENABLE_SIGNING=${ENABLE_SIGNING}"
           } >> "$GITHUB_ENV"
 
           echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -1278,6 +1293,7 @@ jobs:
             echo "USE_D8=${USE_D8}"
             echo "CACHE_SCHEMA=${CACHE_SCHEMA}"
             echo "GRAPH_SCHEMA=${GRAPH_SCHEMA}"
+            echo "ENABLE_SIGNING=${ENABLE_SIGNING}"
             sha256sum < "$GITHUB_WORKSPACE/lemonades.xml"
           ) | sha256sum | awk '{print $1}' )
           echo ">>> [MANIFEST SHA] ${MANIFEST_SHA} (from $(wc -l < /tmp/tree_revs.txt) repos)"
@@ -1350,6 +1366,12 @@ jobs:
           cd ~/evox
           mkdir -p /tmp/ccache-tmp
 
+          # Always shred private signing keys from runner disk when Step 5 exits (success, error, or timeout)
+          cleanup_signing_keys() {
+            rm -rf "$HOME/evox/vendor/evolution-priv/keys" "$HOME/evox/vendor/lineage-priv/keys" /tmp/signing_keys_stage 2>/dev/null || true
+          }
+          trap cleanup_signing_keys EXIT
+
           export BUILD_HOSTNAME=gh-builder
           export BUILD_USERNAME=android-build
           export KBUILD_BUILD_HOST=gh-builder
@@ -1384,6 +1406,280 @@ jobs:
             fi
           }
           apply_device_flags
+
+          # --- Device Identity & Unofficial Maintainer Branding (OnePlus 9R | lemonades | sambhav2358 | #187131 S Avatar | Hide Support) ---
+          python3 - <<'PY'
+          import math, os, pathlib, re, struct, zlib
+          import xml.etree.ElementTree as ET
+
+          MAINTAINER = "sambhav2358"
+          DEVICE_MODEL = "OnePlus 9R"
+          DEVICE_MFR = "OnePlus"
+          AVATAR_HEX = "#187131"
+          AVATAR_RGB = (0x18, 0x71, 0x31)
+
+          # 1. Enforce OnePlus 9R / Unofficial / sambhav2358 in device/oneplus/lemonades/lineage_lemonades.mk
+          lmk = pathlib.Path("device/oneplus/lemonades/lineage_lemonades.mk")
+          if lmk.exists():
+              mk_txt = lmk.read_text(errors="ignore")
+              mk_txt = re.sub(r'(?m)^([ \t]*EVO_BUILD_TYPE[ \t]*[:?]?=[ \t]*)Official\b', r'\1Unofficial', mk_txt)
+              mk_txt = re.sub(r'(?m)^([ \t]*PRODUCT_MODEL[ \t]*[:?]?=[ \t]*).*$', rf'\g<1>{DEVICE_MODEL}', mk_txt)
+              mk_txt = re.sub(r'(?m)^([ \t]*PRODUCT_MANUFACTURER[ \t]*[:?]?=[ \t]*).*$', rf'\g<1>{DEVICE_MFR}', mk_txt)
+              mk_txt = re.sub(r'(?m)^([ \t]*PRODUCT_BRAND[ \t]*[:?]?=[ \t]*).*$', rf'\g<1>{DEVICE_MFR}', mk_txt)
+              if "CI_BRANDING_V59" not in mk_txt:
+                  mk_txt = mk_txt.rstrip() + (
+                      "\n\n# --- CI_BRANDING_V59 (Device Identity & Unofficial Maintainer) ---\n"
+                      f"PRODUCT_MODEL := {DEVICE_MODEL}\n"
+                      f"PRODUCT_MANUFACTURER := {DEVICE_MFR}\n"
+                      f"PRODUCT_BRAND := {DEVICE_MFR}\n"
+                      "EVO_BUILD_TYPE := Unofficial\n"
+                      f"EVO_MAINTAINER := {MAINTAINER}\n"
+                      f"TARGET_MAINTAINER := {MAINTAINER}\n"
+                      f"MAINTAINER := {MAINTAINER}\n"
+                      f"PRODUCT_SYSTEM_PROPERTIES += ro.evolution.maintainer={MAINTAINER}\n"
+                  )
+              lmk.write_text(mk_txt)
+              print(f">>> [BRANDING MK] Patched {lmk} (MODEL={DEVICE_MODEL}, EVO_BUILD_TYPE=Unofficial, MAINTAINER={MAINTAINER})")
+
+          # Safely set ro.product.marketname=OnePlus 9R in device *.prop files (spaces are safe in .prop, unlike PRODUCT_SYSTEM_PROPERTIES)
+          for prop_name in ("device/oneplus/lemonades/system.prop", "device/oneplus/lemonades/product.prop"):
+              pp = pathlib.Path(prop_name)
+              if pp.exists():
+                  ptxt = pp.read_text(errors="ignore")
+                  if re.search(r'(?m)^ro\.product\.marketname=', ptxt):
+                      ptxt = re.sub(r'(?m)^ro\.product\.marketname=.*$', f'ro.product.marketname={DEVICE_MODEL}', ptxt)
+                  else:
+                      ptxt = ptxt.rstrip() + f"\nro.product.marketname={DEVICE_MODEL}\n"
+                  pp.write_text(ptxt)
+                  print(f">>> [BRANDING PROP] Set ro.product.marketname={DEVICE_MODEL} in {pp}")
+
+          # 2. Generate crisp Google-style white 'S' on #187131 circle (both Android VectorDrawable XML and 256x256 RGBA PNG)
+          def build_s_polyline():
+              pts = []
+              cx_t, cy_t, rx_t, ry_t = 0.01, -0.255, 0.255, 0.225
+              for i in range(41):
+                  ang = math.radians(-28.0 - i * (232.0 / 40.0))
+                  pts.append((cx_t + rx_t * math.cos(ang), cy_t + ry_t * math.sin(ang)))
+              cx_b, cy_b, rx_b, ry_b = -0.01, 0.245, 0.285, 0.245
+              for i in range(41):
+                  ang = math.radians(-78.0 + i * (240.0 / 40.0))
+                  pts.append((cx_b + rx_b * math.cos(ang), cy_b + ry_b * math.sin(ang)))
+              return pts
+
+          S_PTS = build_s_polyline()
+
+          def make_avatar_vector_xml():
+              cmds = []
+              for idx, (x, y) in enumerate(S_PTS):
+                  vx, vy = 54.0 + 54.0 * x, 54.0 + 54.0 * y
+                  cmds.append(f"{'M' if idx == 0 else 'L'}{vx:.2f},{vy:.2f}")
+              s_path = " ".join(cmds)
+              return (
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
+                  '    android:width="108dp"\n'
+                  '    android:height="108dp"\n'
+                  '    android:viewportWidth="108"\n'
+                  '    android:viewportHeight="108">\n'
+                  f'    <path android:fillColor="{AVATAR_HEX}"\n'
+                  '        android:pathData="M54,0 A54,54 0 1,1 54,108 A54,54 0 1,1 54,0 Z" />\n'
+                  '    <path android:strokeColor="#FFFFFF"\n'
+                  '        android:strokeWidth="12.0"\n'
+                  '        android:strokeLineCap="round"\n'
+                  '        android:strokeLineJoin="round"\n'
+                  f'        android:pathData="{s_path}" />\n'
+                  '</vector>\n'
+              )
+
+          def make_avatar_png(size=256):
+              segs = list(zip(S_PTS[:-1], S_PTS[1:]))
+              stroke_r = 0.112
+              px_scale = 2.0 / size
+              bg_r, bg_g, bg_b = AVATAR_RGB
+              rows = bytearray()
+              for y in range(size):
+                  rows.append(0)
+                  ny = (y + 0.5) * px_scale - 1.0
+                  for x in range(size):
+                      nx = (x + 0.5) * px_scale - 1.0
+                      dist_c = math.hypot(nx, ny)
+                      c_alpha = max(0.0, min(1.0, (1.0 - dist_c) / (px_scale * 1.2) + 0.5))
+                      if c_alpha <= 0.0:
+                          rows.extend((0, 0, 0, 0))
+                          continue
+                      s_alpha = 0.0
+                      if -0.48 <= nx <= 0.48 and -0.64 <= ny <= 0.64:
+                          min_d2 = 99.0
+                          for (x1, y1), (x2, y2) in segs:
+                              dx, dy = x2 - x1, y2 - y1
+                              l2 = dx * dx + dy * dy
+                              t = 0.0 if l2 == 0.0 else max(0.0, min(1.0, ((nx - x1) * dx + (ny - y1) * dy) / l2))
+                              px, py = x1 + t * dx, y1 + t * dy
+                              d2 = (nx - px) * (nx - px) + (ny - py) * (ny - py)
+                              if d2 < min_d2:
+                                  min_d2 = d2
+                          d = math.sqrt(min_d2)
+                          s_alpha = max(0.0, min(1.0, (stroke_r - d) / (px_scale * 1.2) + 0.5))
+                      r = int(round(bg_r * (1.0 - s_alpha) + 255.0 * s_alpha))
+                      g = int(round(bg_g * (1.0 - s_alpha) + 255.0 * s_alpha))
+                      b = int(round(bg_b * (1.0 - s_alpha) + 255.0 * s_alpha))
+                      a = int(round(255.0 * c_alpha))
+                      rows.extend((r, g, b, a))
+              def chunk(tag, data):
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+              ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+              return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b"")
+
+          AVATAR_XML = make_avatar_vector_xml()
+          ET.fromstring(AVATAR_XML)  # self-validate XML
+          AVATAR_PNG = make_avatar_png(256)
+
+          # 3. Patch maintainer name, clear donate/support URLs, replace maintainer avatar drawables, and hide Support button
+          str_patched, avatar_patched, layout_patched, code_patched = [], [], [], []
+
+          maint_val_re = re.compile(
+              r'^(?:evo(?:lution)?_?)?(?:build_|device_|rom_)?maintainer(?:_name|_summary|_default)?$'
+              r'|^build_maintainer$'
+              r'|^maintainer_name$',
+              re.I,
+          )
+          donate_url_re = re.compile(
+              r'(?:maintainer|evo(?:lution)?|build|rom).*(?:donate|support|telegram|paypal|sponsor|coffee).*(?:url|link)?'
+              r'|^(?:donate|support)_(?:url|link)$',
+              re.I,
+          )
+          avatar_name_re = re.compile(
+              r'maintainer.*(?:avatar|photo|pfp|pic|image|icon|profile)|(?:avatar|photo|pfp|profile).*maintainer',
+              re.I,
+          )
+
+          scan_roots = [
+              pathlib.Path("packages/apps/Settings"),
+              pathlib.Path("device/oneplus"),
+              pathlib.Path("vendor/evolution/overlay"),
+          ]
+
+          # Drop our VectorDrawable into Settings/res/drawable so layouts can reference @drawable/ci_maintainer_avatar_s cleanly
+          settings_drawable_dir = pathlib.Path("packages/apps/Settings/res/drawable")
+          if settings_drawable_dir.exists():
+              (settings_drawable_dir / "ci_maintainer_avatar_s.xml").write_text(AVATAR_XML)
+
+          for root in scan_roots:
+              if not root.exists():
+                  continue
+              for f in sorted(root.rglob("*")):
+                  if not f.is_file():
+                      continue
+                  parts_low = [p.lower() for p in f.parts]
+                  stem_low = f.stem.lower()
+                  suffix_low = f.suffix.lower()
+
+                  # A) XML string resources (res/values*/.../*.xml)
+                  if suffix_low == ".xml" and any(p.startswith("values") for p in parts_low):
+                      orig = f.read_text(errors="ignore")
+                      if "maintainer" not in orig.lower() and "donate" not in orig.lower() and "support" not in orig.lower():
+                          continue
+                      def _patch_str(m):
+                          open_tag, key, body, close_tag = m.group(1), m.group(2), m.group(3), m.group(4)
+                          body_s = body.strip()
+                          if maint_val_re.match(key):
+                              # Never overwrite format strings (%s / %1$s) or UI labels like "Maintained by"
+                              if "%" in body_s or body_s.lower().startswith("maintained by"):
+                                  return m.group(0)
+                              return f"{open_tag}{MAINTAINER}{close_tag}"
+                          if donate_url_re.search(key) and ("http" in body_s.lower() or "url" in key.lower() or "link" in key.lower() or "donate" in key.lower()):
+                              if "%" in body_s:
+                                  return m.group(0)
+                              return f"{open_tag}{close_tag}"
+                          return m.group(0)
+                      cur = re.sub(
+                          r'(<string\b[^>]*\bname="([^"]+)"[^>]*>)(.*?)(</string>)',
+                          _patch_str,
+                          orig,
+                          flags=re.S,
+                      )
+                      if cur != orig:
+                          try:
+                              ET.fromstring(cur)
+                              f.write_text(cur)
+                              str_patched.append(str(f))
+                          except ET.ParseError:
+                              pass
+
+                  # B) Maintainer avatar drawables
+                  elif any(p.startswith("drawable") or p.startswith("mipmap") for p in parts_low) and avatar_name_re.search(stem_low):
+                      if suffix_low == ".xml":
+                          f.write_text(AVATAR_XML)
+                          avatar_patched.append(str(f))
+                      elif suffix_low == ".png":
+                          f.write_bytes(AVATAR_PNG)
+                          avatar_patched.append(str(f))
+                      elif suffix_low in (".webp", ".jpg", ".jpeg"):
+                          new_png = f.with_suffix(".png")
+                          new_png.write_bytes(AVATAR_PNG)
+                          f.unlink()
+                          avatar_patched.append(f"{f}->{new_png.name}")
+
+                  # C) Settings XML layouts containing maintainer + (support or donate or avatar)
+                  elif root == pathlib.Path("packages/apps/Settings") and suffix_low == ".xml" and any(p.startswith("layout") for p in parts_low):
+                      orig = f.read_text(errors="ignore")
+                      if "maintainer" not in orig.lower():
+                          continue
+                      cur = orig
+                      # Swap maintainer ImageView src to our #187131 S avatar
+                      def _patch_avatar_tag(m):
+                          tag = m.group(0)
+                          if "android:src=" in tag:
+                              return re.sub(r'android:src="[^"]*"', 'android:src="@drawable/ci_maintainer_avatar_s"', tag)
+                          if "app:srcCompat=" in tag:
+                              return re.sub(r'app:srcCompat="[^"]*"', 'app:srcCompat="@drawable/ci_maintainer_avatar_s"', tag)
+                          return tag
+                      cur = re.sub(
+                          r'<[^>]*(?:ImageView|ShapeableImageView)[^>]*maintainer[^>]*/?>',
+                          _patch_avatar_tag,
+                          cur,
+                          flags=re.S | re.I,
+                      )
+                      # Hide Support / Donate button element cleanly with android:visibility="gone"
+                      def _hide_support_tag(m):
+                          tag = m.group(0)
+                          if not re.search(r'(?:android:id="@\+id/[^"]*(?:support|donate)[^"]*"|android:text="@string/[^"]*(?:support|donate)[^"]*")', tag, re.I):
+                              return tag
+                          if "android:visibility=" in tag:
+                              return re.sub(r'android:visibility="[^"]*"', 'android:visibility="gone"', tag)
+                          if tag.endswith("/>"):
+                              return tag[:-2] + '\n        android:visibility="gone" />'
+                          return tag[:-1] + '\n        android:visibility="gone">'
+                      cur = re.sub(r'<[A-Za-z0-9_.]+[^>]*>', _hide_support_tag, cur, flags=re.S)
+                      if cur != orig:
+                          try:
+                              ET.fromstring(cur)
+                              f.write_text(cur)
+                              layout_patched.append(str(f))
+                          except ET.ParseError:
+                              pass
+
+                  # D) Settings Java/Kotlin View controllers touching maintainer + support/donate
+                  elif root == pathlib.Path("packages/apps/Settings") and suffix_low in (".java", ".kt") and "src" in parts_low:
+                      orig = f.read_text(errors="ignore")
+                      low = orig.lower()
+                      if "maintainer" not in low or ("support" not in low and "donate" not in low):
+                          continue
+                      out_lines = []
+                      for ln in orig.splitlines(keepends=True):
+                          if re.search(r'(?:support|donate)', ln, re.I) and "View.VISIBLE" in ln:
+                              ln = ln.replace("View.VISIBLE", "View.GONE")
+                          out_lines.append(ln)
+                      cur = "".join(out_lines)
+                      if cur != orig:
+                          f.write_text(cur)
+                          code_patched.append(str(f))
+
+          print(f">>> [BRANDING XML] Maintainer/Support strings patched ({len(str_patched)}): {', '.join(str_patched[:10]) or 'NONE'}")
+          print(f">>> [BRANDING AVATAR] #187131 'S' drawables patched ({len(avatar_patched)}): {', '.join(avatar_patched[:10]) or 'NONE'}")
+          print(f">>> [BRANDING LAYOUT] Layouts patched ({len(layout_patched)}): {', '.join(layout_patched[:10]) or 'NONE'}")
+          print(f">>> [BRANDING CODE] View controllers patched ({len(code_patched)}): {', '.join(code_patched[:10]) or 'NONE'}")
+          PY
 
           # Unlock full Virtual A/B super capacity (7516192768 - 4MiB = 7511998464) & trim Vanilla GApps reserved padding (64MiB)
           python3 - <<'PY'
@@ -2159,6 +2455,135 @@ jobs:
           PY
           )"
 
+          # --- Persistent Inline Private Signing Keys (Option A: sambhav-2358/evox-signing-keys) ---
+          if [ "$ENABLE_SIGNING" = "true" ]; then
+            echo ">>> [SIGNING] Preparing persistent private keys from ${SIGNING_KEYS_REPO}..."
+            KEYS_STAGE="/tmp/signing_keys_stage"
+            KEYS_DEST="$HOME/evox/vendor/evolution-priv/keys"
+            rm -rf "$KEYS_STAGE" "$KEYS_DEST"
+            mkdir -p "$(dirname "$KEYS_DEST")"
+            AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+
+            set +e
+            git -c "http.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" clone --depth=1 "https://github.com/${SIGNING_KEYS_REPO}.git" "$KEYS_STAGE" >/dev/null 2>&1
+            CLONE_RC=$?
+            set -e
+
+            if [ "$CLONE_RC" -eq 0 ] && [ -f "$KEYS_STAGE/keys.mk" ] && [ -f "$KEYS_STAGE/releasekey.pk8" ] && [ -f "$KEYS_STAGE/releasekey.x509.pem" ] && [ -f "$KEYS_STAGE/.ci_keys_generated" ]; then
+              echo ">>> [SIGNING] Pulled existing persistent key set from ${SIGNING_KEYS_REPO}!"
+            else
+              echo ">>> [SIGNING] ${SIGNING_KEYS_REPO} is empty — running ONE-TIME Evolution X key bootstrap..."
+              rm -rf "$KEYS_STAGE"
+              git clone --depth=1 https://github.com/Evolution-X/vendor_evolution-priv_keys-template "$KEYS_STAGE"
+              rm -rf "$KEYS_STAGE/.git"
+
+              # Customize X.509 certificate subject in make_key.sh / keys.sh
+              python3 - "$KEYS_STAGE" <<'PY'
+          import pathlib, re, sys
+          stage = pathlib.Path(sys.argv[1])
+          subj = "/C=IN/ST=Karnataka/L=Bengaluru/O=sambhav2358/OU=EvolutionX/CN=sambhav2358/emailAddress=sambhav2358@users.noreply.github.com"
+          for name in ("make_key.sh", "keys.sh"):
+              p = stage / name
+              if not p.exists():
+                  continue
+              orig = p.read_text(errors="ignore")
+              cur = re.sub(r'(?m)^([ \t]*subject=)[^\n]+$', rf'\1"{subj}"', orig)
+              cur = re.sub(r'/C=[^"\'\s]+/CN=[^"\'\s]+', subj, cur)
+              if cur != orig:
+                  p.write_text(cur)
+                  print(f">>> [SIGNING BOOTSTRAP] Updated certificate subject in {name}")
+          PY
+
+              ORIG_REL_SHA=""
+              [ -f "$KEYS_STAGE/releasekey.x509.pem" ] && ORIG_REL_SHA=$(sha256sum "$KEYS_STAGE/releasekey.x509.pem" | awk '{print $1}')
+              rm -f "$KEYS_STAGE/releasekey.pk8" "$KEYS_STAGE/releasekey.x509.pem"
+
+              # Put external/avb in PATH if present so AVB key generation succeeds if keys.sh invokes avbtool
+              AVB_BIN_DIR=""
+              if [ -f "$HOME/evox/external/avb/avbtool.py" ]; then
+                AVB_BIN_DIR="/tmp/ci_avb_bin"
+                mkdir -p "$AVB_BIN_DIR"
+                printf '#!/usr/bin/env bash\nexec python3 "%s/evox/external/avb/avbtool.py" "$@"\n' "$HOME" > "$AVB_BIN_DIR/avbtool"
+                chmod +x "$AVB_BIN_DIR/avbtool"
+              fi
+
+              (
+                cd "$KEYS_STAGE"
+                chmod +x ./keys.sh ./make_key.sh 2>/dev/null || true
+                if [ -n "$AVB_BIN_DIR" ]; then
+                  export PATH="${AVB_BIN_DIR}:$PATH"
+                fi
+                yes "" | bash ./keys.sh || bash ./keys.sh </dev/null
+              )
+              rm -rf /tmp/ci_avb_bin
+
+              if [ ! -f "$KEYS_STAGE/releasekey.pk8" ] || [ ! -f "$KEYS_STAGE/releasekey.x509.pem" ]; then
+                echo ">>> [SIGNING BOOTSTRAP] ERROR: keys.sh did not produce releasekey.pk8 / releasekey.x509.pem!"
+                ls -la "$KEYS_STAGE"
+                exit 1
+              fi
+              NEW_REL_SHA=$(sha256sum "$KEYS_STAGE/releasekey.x509.pem" | awk '{print $1}')
+              if [ -n "$ORIG_REL_SHA" ] && [ "$NEW_REL_SHA" = "$ORIG_REL_SHA" ]; then
+                echo ">>> [SIGNING BOOTSTRAP] ERROR: releasekey.x509.pem matches template placeholder!"
+                exit 1
+              fi
+
+              date -u +"generated_utc=%Y-%m-%dT%H:%M:%SZ" > "$KEYS_STAGE/.ci_keys_generated"
+
+              (
+                cd "$KEYS_STAGE"
+                git init -b main >/dev/null
+                git config user.name "sambhav2358"
+                git config user.email "sambhav2358@users.noreply.github.com"
+                git add -A
+                git commit -m "Bootstrap persistent Evolution X signing keys (one-time)" >/dev/null
+                set +e
+                git -c "http.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" push "https://github.com/${SIGNING_KEYS_REPO}.git" HEAD:main >/dev/null 2>&1
+                PUSH_RC=$?
+                set -e
+                if [ "$PUSH_RC" -ne 0 ]; then
+                  echo ">>> [SIGNING BOOTSTRAP] Push raced with peer account (rc=${PUSH_RC}); pulling canonical keys from ${SIGNING_KEYS_REPO}..."
+                  cd /tmp
+                  rm -rf "$KEYS_STAGE"
+                  git -c "http.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" clone --depth=1 "https://github.com/${SIGNING_KEYS_REPO}.git" "$KEYS_STAGE" >/dev/null 2>&1
+                else
+                  echo ">>> [SIGNING BOOTSTRAP] Pushed persistent key set to private repo ${SIGNING_KEYS_REPO} (branch main)!"
+                fi
+              )
+            fi
+
+            if [ ! -f "$KEYS_STAGE/keys.mk" ] || [ ! -f "$KEYS_STAGE/releasekey.pk8" ] || [ ! -f "$KEYS_STAGE/releasekey.x509.pem" ]; then
+              echo "::error::Signing key set incomplete after clone/bootstrap! Check ${SIGNING_KEYS_REPO}."
+              exit 1
+            fi
+
+            rm -rf "$KEYS_STAGE/.git"
+            cp -a "$KEYS_STAGE" "$KEYS_DEST"
+            rm -rf "$KEYS_STAGE"
+            chmod 600 "$KEYS_DEST"/*.pk8 2>/dev/null || true
+
+            # Verify Evolution X build tree auto-includes vendor/evolution-priv/keys/keys.mk; fallback-hook if tree uses lineage-priv or none
+            if grep -rq "vendor/evolution-priv/keys/keys\.mk" vendor/ build/ device/ 2>/dev/null; then
+              echo ">>> [SIGNING] Verified native auto-include of vendor/evolution-priv/keys/keys.mk"
+            elif grep -rq "vendor/lineage-priv/keys/keys\.mk" vendor/ build/ device/ 2>/dev/null; then
+              mkdir -p "$HOME/evox/vendor/lineage-priv"
+              ln -sfn "$KEYS_DEST" "$HOME/evox/vendor/lineage-priv/keys"
+              echo ">>> [SIGNING] Linked vendor/lineage-priv/keys -> vendor/evolution-priv/keys"
+            else
+              if ! grep -q "vendor/evolution-priv/keys/keys.mk" device/oneplus/lemonades/lineage_lemonades.mk; then
+                printf '\n-include vendor/evolution-priv/keys/keys.mk\n' >> device/oneplus/lemonades/lineage_lemonades.mk
+              fi
+              echo ">>> [SIGNING] Added -include vendor/evolution-priv/keys/keys.mk to lineage_lemonades.mk"
+            fi
+
+            REL_FP=$(openssl x509 -noout -fingerprint -sha256 -in "$KEYS_DEST/releasekey.x509.pem" 2>/dev/null || echo "UNKNOWN")
+            REL_SUBJ=$(openssl x509 -noout -subject -in "$KEYS_DEST/releasekey.x509.pem" 2>/dev/null || echo "UNKNOWN")
+            echo ">>> [SIGNING ACTIVE] Public releasekey ${REL_FP} | ${REL_SUBJ}"
+            unset AUTH_B64
+          else
+            echo ">>> [SIGNING] Disabled (enable_signing=false) — building with default test-keys."
+          fi
+
           source build/envsetup.sh
           breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
 
@@ -2397,7 +2822,7 @@ jobs:
               "Slim Soong/Ninja Graph v5.9 (${SESSION_ID})" \
               "Pinned manifest-matched slim Ninja graph uploaded in Stage 1 (SHA=${MANIFEST_SHA}, schema=${GRAPH_SCHEMA})." \
               "{\"session_id\":\"${SESSION_ID}\",\"manifest_sha\":\"${MANIFEST_SHA}\",\"graph_schema\":\"${GRAPH_SCHEMA}\",\"cache_schema\":\"${CACHE_SCHEMA}\"}" \
-              "--exclude=out/.lock --exclude=out/.ninja_fifo --exclude=out/.path_interposer_log --exclude=out/soong_ui --exclude=out/soong/.temp --exclude=out/*.log* --exclude=out/*.trace*" \
+              "--exclude=out/.lock --exclude=out/.ninja_fifo --exclude=out/.path_interposer_log --exclude=out/soong_ui --exclude=out/soong/.temp --exclude=out/*.log* --exclude=out/*.trace* --exclude=*.pk8" \
               "/tmp/pinned_revs.txt /tmp/frameworks_av_rev.txt /tmp/frameworks_av_src.txt"
 
             for g in $(gh api "repos/${REPO_SLUG}/releases?per_page=100" | python3 -c 'import json,sys; keep=sys.argv[1]; print("\n".join(r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("soong-graph-slim-") and r["tag_name"]!=keep))' "$GRAPH_TAG" 2>/dev/null || true); do
@@ -3405,7 +3830,8 @@ jobs:
                 -f use_d8="$USE_D8" \
                 -f sniper_min_vm_score="${{ inputs.sniper_min_vm_score || '2000000' }}" \
                 -f min_vm_score="${{ inputs.min_vm_score || '2900000' }}" \
-                -f auto_reroll_slow_vm="${{ inputs.auto_reroll_slow_vm != false && 'true' || 'false' }}"; then
+                -f auto_reroll_slow_vm="${{ inputs.auto_reroll_slow_vm != false && 'true' || 'false' }}" \
+                -f enable_signing="${ENABLE_SIGNING}"; then
                 OK=1
                 break
               fi
