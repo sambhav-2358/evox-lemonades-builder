@@ -12,7 +12,7 @@ on:
           - sniper2_union
           - rom_build
       account_slot:
-        description: "Workload split (auto = start on sambhav-2358, middle on sambhav2358)"
+        description: "Workload split (auto = start on sambhav-2358, middle on sam)"
         type: choice
         default: auto
         options:
@@ -86,7 +86,7 @@ permissions:
 env:
   WORKFLOW_FILE: "slim-autopilot.yml"
   PRIMARY_REPO: "sambhav-2358/evox-lemonades-builder"
-  SECONDARY_REPO: "sambhav2358/evox-lemondes-builder"
+  SECONDARY_REPO: "sam/evox-lemondes-builder"
   SIGNING_KEYS_REPO: "sambhav-2358/evox-signing-keys"
   RECOMPRESS_LEVEL: "6"
   MAX_PASS: "167"
@@ -144,7 +144,7 @@ jobs:
 
           if [ "$CUR_PASS" -eq 1 ] && [ "$ENABLE_SIGNING" = "true" ]; then
             if ! gh api "repos/${SIGNING_KEYS_REPO}" >/dev/null 2>&1; then
-              echo "::error::Cannot access private signing keys repo '${SIGNING_KEYS_REPO}' with AUTOPILOT_PAT! Make sure '${SIGNING_KEYS_REPO}' exists, 'sambhav2358' is an accepted collaborator (if running on secondary account), and AUTOPILOT_PAT has full 'repo' scope."
+              echo "::error::Cannot access private signing keys repo '${SIGNING_KEYS_REPO}' with AUTOPILOT_PAT! Make sure '${SIGNING_KEYS_REPO}' exists, 'sam' is an accepted collaborator (if running on secondary account), and AUTOPILOT_PAT has full 'repo' scope."
               exit 1
             fi
             echo ">>> [SIGNING PREFLIGHT] Verified access to private keys repo: ${SIGNING_KEYS_REPO}"
@@ -1407,18 +1407,18 @@ jobs:
           }
           apply_device_flags
 
-          # --- Device Identity & Unofficial Maintainer Branding (OnePlus 9R | lemonades | sambhav2358 | #187131 S Avatar | Hide Support) ---
+          # --- Device Identity & Unofficial Maintainer Branding (OnePlus 9R | lemonades | sam | #187131 S Avatar | Hide Support) ---
           python3 - <<'PY'
           import math, os, pathlib, re, struct, zlib
           import xml.etree.ElementTree as ET
 
-          MAINTAINER = "sambhav2358"
+          MAINTAINER = "sam"
           DEVICE_MODEL = "OnePlus 9R"
           DEVICE_MFR = "OnePlus"
           AVATAR_HEX = "#187131"
           AVATAR_RGB = (0x18, 0x71, 0x31)
 
-          # 1. Enforce OnePlus 9R / Unofficial / sambhav2358 in device/oneplus/lemonades/lineage_lemonades.mk
+          # 1. Enforce OnePlus 9R / Unofficial / sam in device/oneplus/lemonades/lineage_lemonades.mk
           lmk = pathlib.Path("device/oneplus/lemonades/lineage_lemonades.mk")
           if lmk.exists():
               mk_txt = lmk.read_text(errors="ignore")
@@ -2481,7 +2481,7 @@ jobs:
               python3 - "$KEYS_STAGE" <<'PY'
           import pathlib, re, sys
           stage = pathlib.Path(sys.argv[1])
-          subj = "/C=IN/ST=Karnataka/L=Bengaluru/O=sambhav2358/OU=EvolutionX/CN=sambhav2358/emailAddress=sambhav2358@users.noreply.github.com"
+          subj = "/C=IN/ST=Karnataka/L=Bengaluru/O=sam/OU=EvolutionX/CN=sam/emailAddress=sam@users.noreply.github.com"
           for name in ("make_key.sh", "keys.sh"):
               p = stage / name
               if not p.exists():
@@ -2533,8 +2533,8 @@ jobs:
               (
                 cd "$KEYS_STAGE"
                 git init -b main >/dev/null
-                git config user.name "sambhav2358"
-                git config user.email "sambhav2358@users.noreply.github.com"
+                git config user.name "sam"
+                git config user.email "sam@users.noreply.github.com"
                 git add -A
                 git commit -m "Bootstrap persistent Evolution X signing keys (one-time)" >/dev/null
                 set +e
